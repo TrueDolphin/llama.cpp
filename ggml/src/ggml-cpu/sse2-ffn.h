@@ -2,6 +2,7 @@
 // Each machine returns its part of the sum behind the down matrix, so the block needs one round trip instead of two.
 #pragma once
 #include "split-proto.h"
+#include <emmintrin.h>
 #include <atomic>
 #include <cstring>
 #include <functional>
@@ -29,6 +30,49 @@ static inline void pack(const float * x, int64_t stride, int64_t k, char * q, si
     }
 }
 
+// 64 sums in 16 bits, the largest becomes 32767; both sides round the same way, so results don't depend on who computed them
+static inline void shorten(const float * x, split_short & o) {
+    const __m128 sign = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+    __m128 m = _mm_setzero_ps();
+    for (int i = 0; i < PIECE; i += 4) m = _mm_max_ps(m, _mm_and_ps(_mm_loadu_ps(x + i), sign));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    const float most = _mm_cvtss_f32(m);
+    o.scale = most / 32767.0f;
+    const __m128 by = _mm_set1_ps(o.scale > 0 ? 1.0f / o.scale : 0.0f);
+    for (int i = 0; i < PIECE; i += 8) {
+        const __m128i a = _mm_cvtps_epi32(_mm_mul_ps(_mm_loadu_ps(x + i), by)), c = _mm_cvtps_epi32(_mm_mul_ps(_mm_loadu_ps(x + i + 4), by));
+        _mm_storeu_si128((__m128i *) (o.x + i), _mm_packs_epi32(a, c));
+    }
+}
+
+static inline void lengthen(const split_short & o, float * x) {
+    const __m128 by = _mm_set1_ps(o.scale);
+    for (int i = 0; i < PIECE; i += 8) {
+        const __m128i v = _mm_loadu_si128((const __m128i *) (o.x + i));
+        _mm_storeu_ps(x + i,     _mm_mul_ps(_mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(v, v), 16)), by));
+        _mm_storeu_ps(x + i + 4, _mm_mul_ps(_mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(v, v), 16)), by));
+    }
+}
+
+// tells a helper which slices of the sums are complete, so it can send them while the rest is still being computed
+struct slicer {
+    split_short * box = nullptr; // the sums in 16 bits go here too, for k vectors
+    int64_t k = 0;
+    std::function<void(int64_t)> ready; // called with the slice, by whichever thread finishes it; not for the last one
+    std::atomic<int64_t> left[SPLIT_SLICES];
+    int64_t each = 0, count = 0;
+    void start(int64_t rows, int64_t slices, std::function<void(int64_t)> f) {
+        ready = std::move(f); count = slices; each = rows / slices;
+        for (auto & x : left) x.store(each, std::memory_order_relaxed);
+    }
+    // rows [r, r + PIECE) of vectors [v0, v0 + nv) are done
+    void done(const float * sums, int64_t rows, int64_t v0, int64_t nv, int64_t r) {
+        for (int64_t v = v0; box && v < v0 + nv; v++) shorten(sums + v * rows + r, box[r / PIECE * k + v]);
+        if (ready && r / each < count - 1 && left[r / each].fetch_sub(PIECE, std::memory_order_acq_rel) == PIECE) ready(r / each);
+    }
+};
+
 struct job {
     const ggml_tensor * up, * gate, * down; // down holds only the columns of this slice
     int64_t first, cols, n;                 // rows [first, first+cols) of up and gate, for n vectors
@@ -39,14 +83,10 @@ struct job {
     std::unique_ptr<std::atomic<int>[]> left;
     int64_t blocks, lots, pad, room = 0;
     int64_t down_rows() const { return down->ne[1]; }
-    // a helper can send the first half of the sums while the second half is still being computed
-    std::function<void()> half;
-    std::atomic<int64_t> half_left{0};
-    void half_done(int64_t r) { if (half && r < down_rows() / 2 && half_left.fetch_sub(PIECE, std::memory_order_acq_rel) == PIECE) half(); }
+    slicer parts;
 
     // one thread, before the two rounds
     void prepare() {
-        half_left = down_rows() / 2;
         blocks = cols / QK_K; lots = (n + LOT - 1) / LOT; pad = split_vectors(n);
         h.resize((size_t) (pad * cols));
         q.resize((size_t) (pad * blocks) * sizeof(block_q8_K));
@@ -75,7 +115,7 @@ struct job {
     void run2(int64_t unit) {
         const int64_t per = down->ne[1] / PIECE, v0 = unit / per * LOT, r = unit % per * PIECE;
         sse2net_mul(down, q.data() + (size_t) (v0 * blocks) * sizeof(block_q8_K), std::min(LOT, n - v0), out + v0 * down->ne[1] + r, down->ne[1], r, PIECE);
-        half_done(r);
+        parts.done(out, down->ne[1], v0, std::min(LOT, n - v0), r);
     }
 };
 

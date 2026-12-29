@@ -19,19 +19,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 #include <omp.h>
 #include <sched.h>
 
 extern "C" bool sse2net_mul(const struct ggml_tensor * t, const void * act, int64_t n, float * out, int64_t stride, int64_t first, int64_t count);
 // graphics chip, in sse2-gpu.h: begin returns how many of the last rows it took (0 unless this is the output block)
-extern "C" int64_t sse2gpu_begin(const struct ggml_tensor * t, const void * act, int64_t pool);
-extern "C" void sse2gpu_finish(float * dst);
+extern "C" int64_t sse2gpu_begin(const struct ggml_tensor * t, const void * act, int64_t pool, int64_t n);
+extern "C" void sse2gpu_finish(float * dst, int64_t stride);
 extern "C" void sse2gpu_warm();
 
 struct held { ggml_context * ctx; ggml_backend_buffer_t buf; ggml_tensor * t; };
 
 static int spin_ms = 20;
+static int64_t log_n = 1; // SPLIT_LOG_N: requests for this many vectors are timed, each group by itself
 
 // read one matrix block and let ggml reorder it exactly as llama.cpp does at load
 static bool load(int fd, const split_msg & m, std::vector<held> & mats) {
@@ -51,13 +53,13 @@ static bool load(int fd, const split_msg & m, std::vector<held> & mats) {
 
 // some rows of one block for n vectors, in small pieces so an interrupted thread doesn't hold up the reply
 static void score(const held & h, const void * act, int64_t n, float * out, int64_t first, int64_t rows) {
-    const int64_t gpu = n == 1 && first + rows == h.t->ne[1] ? sse2gpu_begin(h.t, act, rows) : 0; // the chip does single tokens only
+    const int64_t gpu = first + rows == h.t->ne[1] ? sse2gpu_begin(h.t, act, rows, n) : 0;
     const int64_t count = rows - gpu, piece = std::max<int64_t>(8, count / 16 / 8 * 8);
     #pragma omp parallel for schedule(dynamic, 1) num_threads(2)
     for (int64_t a = 0; a < count; a += piece) {
         sse2net_mul(h.t, act, n, out + a, rows, first + a, std::min(piece, count - a));
     }
-    if (gpu) sse2gpu_finish(out - first);
+    if (gpu) sse2gpu_finish(out - first, rows);
 }
 
 // this helper's slice of a whole feed-forward block for n vectors
@@ -157,9 +159,9 @@ static void pick_top(const float * out, size_t count, size_t k, std::vector<spli
 
 // SPLIT_URGENT=1: both threads sleep while waiting and go before ordinary programs while they calculate.
 // SPLIT_URGENT=2: they stay awake between the blocks of an answer, but at the lowest priority, so anything else on the machine goes first.
-// Only for a few vectors at a time (some ms), so the machine's other work always gets its turn; long batches run as usual.
+// Only for up to 32 vectors at a time (tens of ms at most), with a pause between requests, so the machine's other work gets its turn; long batches run as usual.
 static int threads[2], urgent_now = 0, urgent_on = 0;
-static bool early_on = false; // SPLIT_EARLY=1: the first half of a reply leaves while the second is being computed
+static bool early_on = false; // SPLIT_EARLY=1: parts of a reply leave while the rest is being computed
 
 enum { USUAL = 0, FIRST = 1, LAST = 2 };
 static void urgent(int how) {
@@ -195,34 +197,58 @@ static void serve(int fd) {
     sse2ffn::job job;
     std::vector<dnet> nets;
     sse2dnet::job heads;
-    std::vector<float> gb, layers; // gates then betas; ms per delta-net layer, single tokens
+    std::vector<float> gb, layers; // gates then betas; ms per delta-net layer
     std::vector<std::unique_ptr<attn>> looks;
     sse2attn::job look;
     sse2attn::plan plan;
     sse2attn::turns turns;
-    std::vector<float> attentions; // ms per attention layer, single tokens
+    std::vector<float> attentions; // ms per attention layer
     std::vector<float> times; // ms per shared layer matrix (not the output one)
-    std::vector<float> blocks; // ms per feed-forward block, single tokens
+    std::vector<float> blocks; // ms per feed-forward block
     long long n = 0;
     double ms = 0, bytes = 0;
     split_msg m;
-    size_t have = 0, sent = 0; // bytes of the request read so far; floats of the reply sent early
+    size_t have = 0; // bytes of the request read so far
     bool lost = false;
-    // for a single token: sends the first half of the sums once they are there, called by whichever thread finishes them
-    // more: numbers that follow the sums
-    const auto early = [&](int64_t total, int64_t rows, int64_t t0, int64_t more = 0) -> std::function<void()> {
-        sent = 0;
-        if (!early_on || total != 1) return nullptr;
-        return [&, rows, t0, more] {
-            const split_head h = { (uint32_t) (rows + more), (float) ((ggml_time_us() - t0) / 1e3) };
-            sent = (size_t) rows / 2;
-            if (!split_send2(fd, &h, sizeof(h), out.data(), sent * sizeof(float))) lost = true;
-        };
+    std::mutex sending;
+    std::vector<split_short> box; // the sums of a group in 16 bits
+    struct { int64_t k, rows, slices, sent; unsigned ready; bool first, small; split_head head; int64_t t0; double part; } reply = {}; // sums of k tokens, slices of them sent and ready
+    // slices [from, to) as they travel
+    const auto pieces = [&](iovec * v, int64_t from, int64_t to) {
+        if (!reply.small) return split_pieces(v, out.data(), reply.k, reply.rows, reply.slices, from, to);
+        const int64_t each = reply.rows / reply.slices / sse2ffn::PIECE * reply.k;
+        v[0] = { box.data() + from * each, (size_t) ((to - from) * each) * sizeof(split_short) };
+        return 1;
     };
-    // the sums of k tokens of a request for total, less what is on its way already; all: numbers in the whole reply if not total * rows
-    const auto answer_rest = [&](int64_t total, int64_t k, int64_t rows, int64_t from, double ms1, int64_t all = -1) {
-        const split_head h = { (uint32_t) (all < 0 ? total * rows : all), (float) (ms1 * (double) total / (double) k) };
-        return !lost && split_send2(fd, &h, from || sent ? 0 : sizeof(h), out.data() + sent, (out.size() - sent) * sizeof(float), (char *) act.data(), &have, act.size());
+    // starts a group of k tokens of a request for total, all numbers in the whole reply; its slices leave in order, sent by whichever thread finishes one
+    const auto start_reply = [&](sse2ffn::slicer & parts, int64_t total, int64_t k, int64_t rows, int64_t from, int64_t all) {
+        reply = { k, rows, split_slices(total, rows), 0, 0, from == 0, m.type == 1, { (uint32_t) all, 0 }, ggml_time_us(), (double) total / (double) std::max<int64_t>(1, k) };
+        if (reply.small && box.size() < (size_t) (k * rows / sse2ffn::PIECE)) box.resize((size_t) (k * rows / sse2ffn::PIECE));
+        parts.box = reply.small ? box.data() : nullptr;
+        parts.k   = k;
+        parts.start(rows, reply.slices, !early_on || k == 0 || reply.slices == 1 ? std::function<void(int64_t)>() : [&](int64_t s) {
+            std::lock_guard<std::mutex> hold(sending);
+            reply.ready |= 1u << s;
+            int64_t to = reply.sent;
+            while (reply.ready >> to & 1) to++;
+            if (to == reply.sent || lost) return;
+            iovec v[1 + SPLIT_SLICES * SPLIT_SLICED];
+            reply.head.ms = (float) ((double) (ggml_time_us() - reply.t0) / 1e3 * reply.part);
+            v[0] = { &reply.head, reply.first && reply.sent == 0 ? sizeof(reply.head) : 0 };
+            if (!split_send_all(fd, v, 1 + pieces(v + 1, reply.sent, to))) lost = true;
+            reply.sent = to;
+        });
+    };
+    // after the last round: what is not on its way yet, then the numbers behind the sums
+    const auto end_reply = [&] {
+        iovec v[2 + SPLIT_SLICES * SPLIT_SLICED];
+        const size_t sums = (size_t) (reply.k * reply.rows);
+        reply.head.ms = (float) ((double) (ggml_time_us() - reply.t0) / 1e3 * reply.part);
+        v[0] = { &reply.head, reply.first && reply.sent == 0 ? sizeof(reply.head) : 0 };
+        int c = 1;
+        if (reply.k) c += pieces(v + 1, reply.sent, reply.slices);
+        v[c++] = { out.data() + sums, (out.size() - sums) * sizeof(float) };
+        return !lost && split_send_all(fd, v, c, (char *) act.data(), &have, act.size());
     };
     const auto next = [&] {
         if (urgent_on == 2 && urgent_now == FIRST) urgent(LAST);
@@ -241,7 +267,7 @@ static void serve(int fd) {
             if (!split_send(fd, &h, sizeof(h))) break;
             continue;
         }
-        if (m.kind == SPLIT_FFN || m.kind == SPLIT_RUN || m.kind == SPLIT_DNET || m.kind == SPLIT_ATTN) urgent(m.n <= 8 ? FIRST : USUAL);
+        if (m.kind == SPLIT_FFN || m.kind == SPLIT_RUN || m.kind == SPLIT_DNET || m.kind == SPLIT_ATTN) urgent(m.n <= SPLIT_SLICED ? FIRST : USUAL);
         if (m.kind == SPLIT_DNET_SET) {
             if (!dnet_set(fd, m, mats, nets)) { fprintf(stderr, "helper: delta-net layer %u refused\n", m.id); break; }
             continue;
@@ -286,12 +312,12 @@ static void serve(int fd) {
                 heads.gate = gb.data() + from * H;
                 heads.beta = heads.gate + total * H;
                 heads.sum  = out.data();
-                heads.half = early(total, rows, t0);
+                start_reply(heads.parts, total, k, rows, from, total * rows);
                 rounds(heads);
                 const double ms1 = (ggml_time_us() - t0) / 1e3;
-                ok = answer_rest(total, k, rows, from, ms1);
+                ok = end_reply();
                 ms += ms1;
-                if (total == 1) layers.push_back((float) ms1);
+                if (total == log_n) layers.push_back((float) ms1);
             }
             if (!ok) break;
             n++;
@@ -348,12 +374,12 @@ static void serve(int fd) {
                 look.save = [&a, back, from, ret, d](int64_t kv, int64_t t, const ggml_fp16_t * h) {
                     if (kv >= a.s.ret0 && kv < a.s.ret1) memcpy(back + ((t - from) * ret + kv - a.s.ret0) * 2 * d, h, (size_t) (2 * d) * sizeof(*h));
                 };
-                look.half = early(wanted ? total : 0, rows, t0, ret * d);
+                start_reply(look.parts, total, wanted, rows, from, count);
                 rounds(look);
                 const double ms1 = (ggml_time_us() - t0) / 1e3;
-                ok = answer_rest(total, k, rows, from, ms1, count);
+                ok = end_reply();
                 ms += ms1;
-                if (total == 1) attentions.push_back((float) ms1);
+                if (total == log_n) attentions.push_back((float) ms1);
             }
             if (!ok) break;
             n++;
@@ -377,12 +403,12 @@ static void serve(int fd) {
                 }
                 const int64_t t0 = ggml_time_us();
                 out.resize((size_t) (k * rows));
-                job.half = early(total, rows, t0);
+                start_reply(job.parts, total, k, rows, from, total * rows);
                 ffn_slice(job, up, gate, down, (const char *) act.data() + (size_t) from * vec, k, out.data());
                 const double ms1 = (ggml_time_us() - t0) / 1e3;
-                ok = answer_rest(total, k, rows, from, ms1);
+                ok = end_reply();
                 ms += ms1;
-                if (total == 1) blocks.push_back((float) ms1);
+                if (total == log_n) blocks.push_back((float) ms1);
             }
             if (!ok) break;
             n++;
@@ -457,6 +483,7 @@ int main(int argc, char ** argv) {
     if (getenv("SPLIT_URGENT") && atoi(getenv("SPLIT_URGENT"))) { urgent_on = atoi(getenv("SPLIT_URGENT")); if (urgent_on == 1) spin_ms = 0; }
     early_on = getenv("SPLIT_EARLY") && atoi(getenv("SPLIT_EARLY"));
     if (getenv("SPLIT_SPIN_MS")) spin_ms = atoi(getenv("SPLIT_SPIN_MS"));
+    if (getenv("SPLIT_LOG_N")) log_n = atoi(getenv("SPLIT_LOG_N"));
     if (getenv("SPLIT_NICE") && setpriority(PRIO_PROCESS, 0, atoi(getenv("SPLIT_NICE"))) != 0) perror("helper: priority"); // before the threads start
     boost_all();
     const int one = 1, ls = socket(AF_INET, SOCK_STREAM, 0);

@@ -58,6 +58,7 @@ static struct {
     int64_t n = 0, sent_n = 0, most = 0; // vectors in this multiplication and the last request, most ever shared
     long long reused = 0, wasted = 0;
     int top = 0, spin = 20;
+    bool exact = false;
     double own_share = 0.25, own_batch = 0.25, min_weights = 2e6, lag = 0, lag_batch = 0;
     std::vector<float> tmp;
     std::vector<split_hit> hits;
@@ -147,6 +148,7 @@ static void open_peers() {
     S.most        = (int64_t) env("GGML_SPLIT_BATCH", 4096);
     S.min_weights = env("GGML_SPLIT_MIN", 2e6);
     S.lag         = env("GGML_SPLIT_LAG", 0); // weights this CPU gets through in one round trip
+    S.exact       = env("GGML_SPLIT_EXACT", 0) != 0; // sums of whole blocks in 32 bits instead of 16
     S.top         = std::max(0, (int) env("GGML_SPLIT_TOP", 0));
     S.spin        = (int) env("GGML_SPLIT_SPIN", 20);
     std::string all = getenv("GGML_SPLIT");
@@ -368,6 +370,29 @@ static bool receive(const peer & p, float * out, int64_t stride, int64_t count, 
     return true;
 }
 
+// one helper's sums for n vectors of a request for total, which come a group at a time
+static bool receive_sums(int fd, float * out, int64_t n, int64_t total, int64_t group, int64_t rows) {
+    if (S.exact && split_slices(total, rows) == 1) return split_recv(fd, out, (size_t) (n * rows) * sizeof(float), S.spin);
+    static std::vector<split_short> box;
+    for (int64_t from = 0; from < n; from += group) {
+        const int64_t k = std::min(group, n - from), pieces = rows / sse2ffn::PIECE;
+        if (S.exact) {
+            if (!split_recv_sums(fd, out + from * rows, k, total, rows, S.spin)) return false;
+            continue;
+        }
+        if (box.size() < (size_t) (k * pieces)) box.resize((size_t) (k * pieces));
+        if (!split_recv(fd, box.data(), (size_t) (k * pieces) * sizeof(split_short), S.spin)) return false;
+        for (int64_t v = 0; v < k; v++) for (int64_t p = 0; p < pieces; p++) sse2ffn::lengthen(box[(size_t) (p * k + v)], out + (from + v) * rows + p * sse2ffn::PIECE);
+    }
+    return true;
+}
+
+// a helper's sums that were computed here get the rounding of the network, so losing a helper changes nothing
+static void round_sums(std::vector<float> & x, int64_t n, int64_t rows) {
+    split_short o;
+    for (int64_t i = 0; !S.exact && i < n * rows; i += sse2ffn::PIECE) { sse2ffn::shorten(x.data() + i, o); sse2ffn::lengthen(o, x.data() + i); }
+}
+
 // scores that differ from a local recomputation; unsent rows must not beat the lowest one sent
 static void verify(const matrix & m, const float * all, int64_t stride, int top) {
     const int64_t each = m.each[S.n > 1], remote = each * (int64_t) S.peers.size();
@@ -441,7 +466,8 @@ static const ggml_tensor * columns(const ggml_tensor * t, int64_t from, int64_t 
     return all[slot] = s;
 }
 
-// GGML_SPLIT_LOG=1: where the time inside single-token blocks goes, printed at exit
+// GGML_SPLIT_LOG=1: where the time inside blocks of GGML_SPLIT_LOG_N tokens (default 1) goes, printed at exit
+static const int64_t trace_n = (int64_t) env("GGML_SPLIT_LOG_N", 1);
 struct trace {
     const char * what, * name[8];
     std::vector<float> t[8] = {};
@@ -518,7 +544,7 @@ static void block_send(const matrix & u, const matrix & g, int64_t n, int64_t co
     if (S.pending) { drain(); if (S.off) return; }
     const size_t vec = (size_t) (cols / QK_K) * sizeof(block_q8_K), bytes = (size_t) split_vectors(n) * vec, group = (size_t) split_group(n) * vec;
     split_msg msg = {};
-    msg.magic = SPLIT_MAGIC; msg.kind = SPLIT_FFN; msg.id = F.m->id; msg.first = u.id; msg.count = g.id; msg.n = (uint32_t) n;
+    msg.magic = SPLIT_MAGIC; msg.kind = SPLIT_FFN; msg.type = !S.exact; msg.id = F.m->id; msg.first = u.id; msg.count = g.id; msg.n = (uint32_t) n;
     for (auto & p : S.peers) if (!split_send2(p.fd, &msg, sizeof(msg), F.act.data(), std::min(group, bytes))) { drop("send failed", p.name); return; }
     for (size_t at = group; at < bytes; at += group) {
         for (auto & p : S.peers) if (!split_send(p.fd, F.act.data() + at, std::min(group, bytes - at))) { drop("send failed", p.name); return; }
@@ -534,6 +560,7 @@ static void block_finish(const ggml_tensor * up, const ggml_tensor * gate, const
         block_own(up, gate, down, (int64_t) i, n);
         for (int64_t k = 0; k < F.job.units1(); k++) F.job.run1(k);
         for (int64_t k = 0; k < F.job.units2(); k++) F.job.run2(k);
+        round_sums(F.part[i], n, down->ne[1]);
     };
     bool lost = S.off;
     std::string who;
@@ -543,7 +570,7 @@ static void block_finish(const ggml_tensor * up, const ggml_tensor * gate, const
         split_head h = {};
         if (!lost) {
             errno = 0;
-            lost = !split_recv(S.peers[i].fd, &h, sizeof(h), S.spin) || h.n != count || !split_recv(S.peers[i].fd, F.part[i].data(), count * sizeof(float), S.spin);
+            lost = !split_recv(S.peers[i].fd, &h, sizeof(h), S.spin) || h.n != count || !receive_sums(S.peers[i].fd, F.part[i].data(), n, n, split_group(n), down->ne[1]);
             if (lost) fprintf(stderr, "split: %s for %d vectors: reply of %u, expected %zu\n", down->name, (int) n, h.n, count);
             if (lost) who = S.peers[i].name; else ms = std::max(ms, h.ms);
         }
@@ -579,7 +606,7 @@ extern "C" void sse2ffn_compute(const struct ggml_compute_params * params, const
     const int ith = params->ith, nth = params->nth;
     const int64_t n = x->ne[1], cols = x->ne[0], rows_out = down->ne[1];
     const size_t vec = (size_t) (cols / QK_K) * sizeof(block_q8_K);
-    const bool one = ith == 0 && n == 1;
+    const bool one = ith == 0 && n == trace_n;
     if (one) T.start();
     if (ith == 0) {
         F.m = &S.map.find(down->data)->second;
@@ -608,6 +635,10 @@ extern "C" void sse2ffn_compute(const struct ggml_compute_params * params, const
         if (one && k == 0) T.mark(2);
         for (int64_t i; (i = F.next2.fetch_add(1, std::memory_order_relaxed)) < F.job.units2();) F.job.run2(i);
         if (todo > 1) ggml_barrier(params->threadpool);
+    }
+    if (todo > 1) {
+        if (ith == 0) for (size_t i = 0; i + 1 < F.part.size(); i++) round_sums(F.part[i], n, rows_out);
+        ggml_barrier(params->threadpool);
     }
     if (todo == 1) {
         ggml_barrier(params->threadpool); // the check and the fallback reuse the job

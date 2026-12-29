@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-static const uint32_t SPLIT_MAGIC = 0x38545053; // "SPT8"
+static const uint32_t SPLIT_MAGIC = 0x39545053; // "SPT9"
 
 enum { SPLIT_LOAD = 1, SPLIT_SYNC = 2, SPLIT_RUN = 3, SPLIT_FFN = 4, SPLIT_DNET_SET = 5, SPLIT_DNET = 6, SPLIT_DNET_GET = 7, SPLIT_DNET_PUT = 8,
        SPLIT_ATTN_SET = 9, SPLIT_ATTN = 10, SPLIT_ATTN_PUT = 11 };
@@ -34,6 +34,8 @@ struct split_attn {
 };
 struct split_head { uint32_t n; float ms; };       // starts each reply: entries that follow (SYNC: matrices held)
 struct split_hit  { uint32_t row; float score; };  // one entry of a top-only reply
+// FFN, DNET, ATTN with type = 1: the sums come in 16 bits, 64 rows at a time, each time for all vectors of the group; type = 0: in 32 bits
+struct split_short { float scale; int16_t x[64]; };
 
 // vectors stored for n inputs: groups of 4 are interleaved, a tail of 2 or 3 is padded to 4, a tail of 1 stays single
 static inline int64_t split_vectors(int64_t n) { return n % 4 >= 2 ? n + 4 - n % 4 : n; }
@@ -53,6 +55,12 @@ static inline bool split_buffers(int fd) {
     return setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &bytes, sizeof(bytes)) == 0 && out;
 }
 
+// k bytes of the buffers in v are done
+static inline void split_advance(iovec *& v, int & count, size_t k) {
+    for (; count > 0 && k >= v->iov_len; v++, count--) k -= v->iov_len;
+    if (count > 0) { v->iov_base = (char *) v->iov_base + k; v->iov_len -= k; }
+}
+
 static inline bool split_send(int fd, const void * p, size_t n) {
     const char * c = (const char *) p;
     while (n) {
@@ -64,17 +72,16 @@ static inline bool split_send(int fd, const void * p, size_t n) {
     return true;
 }
 
-// two buffers in one packet where they fit; while the socket is full, more of the request is read into in[have, need)
-static inline bool split_send2(int fd, const void * a, size_t an, const void * b, size_t bn, char * in = nullptr, size_t * have = nullptr, size_t need = 0) {
-    size_t done = 0;
-    while (done < an + bn) {
-        iovec v[2] = { { (char *) a + (done < an ? done : an), done < an ? an - done : 0 }, { (char *) b + (done > an ? done - an : 0), done > an ? an + bn - done : bn } };
+// several buffers in one packet where they fit; while the socket is full, more of the request is read into in[have, need)
+static inline bool split_send_all(int fd, iovec * v, int count, char * in = nullptr, size_t * have = nullptr, size_t need = 0) {
+    while (count > 0) {
+        if (v->iov_len == 0) { v++; count--; continue; }
         msghdr h = {};
         h.msg_iov    = v;
-        h.msg_iovlen = 2;
+        h.msg_iovlen = (size_t) count;
         const bool more = in && *have < need;
         ssize_t k = sendmsg(fd, &h, MSG_NOSIGNAL | (more ? MSG_DONTWAIT : 0));
-        if (k > 0) { done += (size_t) k; continue; }
+        if (k > 0) { split_advance(v, count, (size_t) k); continue; }
         if (k < 0 && errno == EINTR) continue;
         if (!more || k == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return false;
         k = recv(fd, in + *have, need - *have, MSG_DONTWAIT);
@@ -86,15 +93,23 @@ static inline bool split_send2(int fd, const void * a, size_t an, const void * b
     return true;
 }
 
+static inline bool split_send2(int fd, const void * a, size_t an, const void * b, size_t bn, char * in = nullptr, size_t * have = nullptr, size_t need = 0) {
+    iovec v[2] = { { (void *) a, an }, { (void *) b, bn } };
+    return split_send_all(fd, v, 2, in, have, need);
+}
+
 // polls without sleeping for spin_ms first, which avoids the wake-up delay between matrices, then blocks
-static inline bool split_recv(int fd, void * p, size_t n, int spin_ms = 0) {
+static inline bool split_recv_all(int fd, iovec * v, int count, int spin_ms = 0) {
     using clock = std::chrono::steady_clock;
-    char * c = (char *) p;
     bool spin = spin_ms > 0;
     unsigned tries = 0;
     clock::time_point until; // set late and checked rarely: reading the clock is slow on these machines
-    while (n) {
-        const ssize_t k = recv(fd, c, n, spin ? MSG_DONTWAIT : 0);
+    while (count > 0) {
+        if (v->iov_len == 0) { v++; count--; continue; }
+        msghdr h = {};
+        h.msg_iov    = v;
+        h.msg_iovlen = (size_t) count;
+        const ssize_t k = recvmsg(fd, &h, spin ? MSG_DONTWAIT : 0);
         if (k < 0 && errno == EINTR) continue;
         if (k < 0 && spin && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             if (++tries == 64) until = clock::now() + std::chrono::milliseconds(spin_ms);
@@ -102,7 +117,35 @@ static inline bool split_recv(int fd, void * p, size_t n, int spin_ms = 0) {
             continue;
         }
         if (k <= 0) return false;
-        c += k; n -= (size_t) k;
+        split_advance(v, count, (size_t) k);
     }
     return true;
+}
+
+static inline bool split_recv(int fd, void * p, size_t n, int spin_ms = 0) {
+    iovec v = { p, n };
+    return split_recv_all(fd, &v, 1, spin_ms);
+}
+
+// The sums of a group of vectors travel in slices of rows, each slice for all its vectors, so a helper can send one while it computes the next.
+// In memory they stay vector by vector on both sides. A single vector goes in halves, long batches are not sliced: their groups overlap already.
+static const int SPLIT_SLICES = 4, SPLIT_SLICED = 32; // most slices, most vectors
+static inline int64_t split_slices(int64_t total, int64_t rows) { return rows % 256 || total > SPLIT_SLICED ? 1 : total == 1 ? 2 : SPLIT_SLICES; }
+
+// the pieces of slices [from, to) for k vectors of rows numbers, in the order they travel; returns how many
+static inline int split_pieces(iovec * v, float * sums, int64_t k, int64_t rows, int64_t slices, int64_t from, int64_t to) {
+    if (slices == 1 || k == 1) { // in one go
+        v[0] = { sums + from * (rows / slices), (size_t) ((to - from) * (rows / slices) * k) * sizeof(float) };
+        return 1;
+    }
+    int c = 0;
+    for (int64_t s = from; s < to; s++) for (int64_t i = 0; i < k; i++) v[c++] = { sums + i * rows + s * (rows / slices), (size_t) (rows / slices) * sizeof(float) };
+    return c;
+}
+
+// the sums of k vectors of a request for total
+static inline bool split_recv_sums(int fd, float * sums, int64_t k, int64_t total, int64_t rows, int spin_ms) {
+    iovec v[SPLIT_SLICES * SPLIT_SLICED];
+    const int64_t slices = split_slices(total, rows);
+    return split_recv_all(fd, v, split_pieces(v, sums, k, rows, slices, 0, slices), spin_ms);
 }

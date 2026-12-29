@@ -251,7 +251,7 @@ static void attn_send(attn & a) {
     }
     const size_t vec = (size_t) (a.l.q->ne[0] / QK_K) * sizeof(block_q8_K), bytes = (size_t) split_vectors(p.n) * vec, group = (size_t) split_group(p.n) * vec, words = p.raw.size() * sizeof(int32_t);
     split_msg m = {};
-    m.magic = SPLIT_MAGIC; m.kind = SPLIT_ATTN; m.id = a.id; m.n = (uint32_t) p.n; m.count = (uint32_t) p.raw.size();
+    m.magic = SPLIT_MAGIC; m.kind = SPLIT_ATTN; m.type = !S.exact; m.id = a.id; m.n = (uint32_t) p.n; m.count = (uint32_t) p.raw.size();
     A.head.resize(sizeof(m) + words);
     memcpy(A.head.data(), &m, sizeof(m));
     memcpy(A.head.data() + sizeof(m), p.raw.data(), words);
@@ -273,7 +273,7 @@ static bool attn_receive(attn & a, size_t i, float & ms) {
     ms = std::max(ms, h.ms);
     for (int64_t from = 0; from < p.n; from += group) {
         const int64_t k = std::min(group, p.n - from), w0 = p.first_wanted(from), w1 = p.first_wanted(from + k);
-        if (w1 > w0 && !split_recv(fd, A.part[i].data() + w0 * rows, (size_t) ((w1 - w0) * rows) * sizeof(float), S.spin)) return false;
+        if (w1 > w0 && !receive_sums(fd, A.part[i].data() + w0 * rows, w1 - w0, p.n, w1 - w0, rows)) return false;
         if (ret == 0) continue;
         A.box.resize((size_t) (k * ret * 2 * d));
         if (!split_recv(fd, A.box.data(), A.box.size() * sizeof(ggml_fp16_t), S.spin)) return false;
@@ -314,7 +314,7 @@ static bool attn_compute(const ggml_compute_params * params, ggml_tensor * dst, 
     const int64_t n = x->ne[1], cols = x->ne[0], rows_out = a.out->ne[1];
     const size_t vec = (size_t) (cols / QK_K) * sizeof(block_q8_K);
     const auto barrier = [&] { ggml_barrier(params->threadpool); };
-    const bool one = ith == 0 && n == 1;
+    const bool one = ith == 0 && n == trace_n;
     if (one) TA.start();
     if (ith == 0) {
         GGML_ASSERT(a.keys && ggml_is_contiguous(x) && ggml_nrows(x) == n);
@@ -363,6 +363,7 @@ static bool attn_compute(const ggml_compute_params * params, ggml_tensor * dst, 
             barrier();
             attn_rounds(A.other, barrier);
         }
+        for (size_t i = 0; ith == 0 && i < S.helpers; i++) round_sums(A.part[i], A.plan.m, rows_out);
         if (ith == 0 && A.check) for (size_t i = 0; i < S.helpers; i++) {
             const int64_t count = A.plan.m * rows_out;
             for (int64_t c = 0; c < count; c++) {

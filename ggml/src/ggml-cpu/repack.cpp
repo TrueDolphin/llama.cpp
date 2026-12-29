@@ -4811,9 +4811,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             sse2g::rows = 0;
             if (ne12 == 1) {
                 sse2net::begin(src0, wdata, ne11);
-                if (ne11 == 1) {
-                    sse2g::begin(src0, wdata, ggml_nrows(src0) - sse2net::rows);
-                }
+                sse2g::begin(src0, wdata, ggml_nrows(src0) - sse2net::rows, ne11);
             }
         }
         ggml_barrier(params->threadpool);
@@ -4893,7 +4891,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
 #if defined(SSE2_NET)
         if (ith == 0 && gpu_rows > 0) {
-            sse2g::finish((float *) dst->data);
+            sse2g::finish((float *) dst->data, (int64_t) (nb1 / nb0));
         }
         if (ith == 0 && net_rows > 0) {
             sse2net::finish((float *) dst->data, (int64_t) (nb1 / nb0));

@@ -241,7 +241,7 @@ static void dnet_send(dnet & d, bool clear) {
     const step & s = N.now;
     const size_t vec = (size_t) (d.in->ne[0] / QK_K) * sizeof(block_q8_K), bytes = (size_t) split_vectors(s.n) * vec, group = (size_t) split_dnet_group(s.n, s.keep) * vec;
     split_msg m = {};
-    m.magic = SPLIT_MAGIC; m.kind = SPLIT_DNET; m.id = d.id; m.n = (uint32_t) s.n; m.first = (uint32_t) s.n_rep; m.top = (s.keep ? 1 : 0) | (clear ? 2 : 0);
+    m.magic = SPLIT_MAGIC; m.kind = SPLIT_DNET; m.type = !S.exact; m.id = d.id; m.n = (uint32_t) s.n; m.first = (uint32_t) s.n_rep; m.top = (s.keep ? 1 : 0) | (clear ? 2 : 0);
     const size_t row = (size_t) d.each * sizeof(float);
     N.head.resize(sizeof(m) + 2 * (size_t) s.n * row);
     memcpy(N.head.data(), &m, sizeof(m));
@@ -266,7 +266,7 @@ static void dnet_finish(dnet & d) {
     for (size_t i = 0; i < S.peers.size() && who.empty(); i++) {
         split_head h = {};
         errno = 0;
-        if (!split_recv(S.peers[i].fd, &h, sizeof(h), S.spin) || h.n != count || !split_recv(S.peers[i].fd, N.part[i].data(), count * sizeof(float), S.spin)) who = S.peers[i].name;
+        if (!split_recv(S.peers[i].fd, &h, sizeof(h), S.spin) || h.n != count || !receive_sums(S.peers[i].fd, N.part[i].data(), s.n, s.n, split_dnet_group(s.n, s.keep), d.out->ne[1])) who = S.peers[i].name;
         ms = std::max(ms, h.ms);
     }
     if (!who.empty()) { drop("no reply", who); N.here = true; }
@@ -324,7 +324,7 @@ extern "C" bool sse2dnet_compute(const struct ggml_compute_params * params, stru
     const int64_t n = x->ne[1], cols = x->ne[0], rows_out = d.out->ne[1], H = d.l.all;
     const size_t vec = (size_t) (cols / QK_K) * sizeof(block_q8_K);
     const auto barrier = [&] { ggml_barrier(params->threadpool); };
-    const bool one = ith == 0 && n == 1;
+    const bool one = ith == 0 && n == trace_n;
     if (one) TN.start();
     if (ith == 0) {
         const ggml_tensor * gate = d.own_gates ? nullptr : dst->src[1], * beta = d.own_gates ? nullptr : dst->src[2], * n_rep = dst->src[d.own_gates ? 1 : 3];
@@ -397,6 +397,7 @@ extern "C" bool sse2dnet_compute(const struct ggml_compute_params * params, stru
     if (N.here || N.check) {
         dnet_replay(d, ith, true, barrier);
         if (ith == 0) {
+            for (size_t i = 0; i < S.helpers; i++) round_sums(N.part[i], n, rows_out);
             if (N.check) dnet_compare(d); else { empty_log(d); d.theirs = false; }
         }
         barrier();

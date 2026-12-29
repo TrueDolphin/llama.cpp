@@ -161,10 +161,7 @@ struct job {
     std::atomic<int64_t> next[3];
     int64_t cols, blocks, lots, wlots, wpad, qrows, krows, room = 0;
     int64_t down_rows() const { return out->ne[1]; }
-    // a helper can send the first half of the sums while the second half is still being computed
-    std::function<void()> half;
-    std::atomic<int64_t> half_left{0};
-    void half_done(int64_t r) { if (half && r < down_rows() / 2 && half_left.fetch_sub(PIECE, std::memory_order_acq_rel) == PIECE) half(); }
+    sse2ffn::slicer parts;
 
     // key heads that heads [first, first+heads) read
     void keys_of_heads() { kv0 = first / l->ratio(); kvs = (first + heads - 1) / l->ratio() + 1 - kv0; }
@@ -172,7 +169,6 @@ struct job {
     // one thread, before the rounds; the other threads may start once it is done
     void prepare() {
         w0 = p->first_wanted(t0); m = p->first_wanted(t0 + n) - w0;
-        half_left = down_rows() / 2;
         cols = heads * l->dim; blocks = cols / QK_K; qrows = heads * 2 * l->dim; krows = kvs * 2 * l->dim;
         lots = (n + LOT - 1) / LOT; wlots = (m + LOT - 1) / LOT; wpad = split_vectors(m);
         raw_q.resize((size_t) (split_vectors(n) * qrows));
@@ -256,7 +252,7 @@ struct job {
     void sums(int64_t unit) {
         const int64_t per = out->ne[1] / PIECE, v0 = unit / per * LOT, r = unit % per * PIECE;
         sse2net_mul(out, q8.data() + (size_t) (v0 * blocks) * sizeof(block_q8_K), std::min(LOT, m - v0), sum + v0 * out->ne[1] + r, out->ne[1], r, PIECE);
-        half_done(r);
+        parts.done(sum, out->ne[1], v0, std::min(LOT, m - v0), r);
     }
 };
 

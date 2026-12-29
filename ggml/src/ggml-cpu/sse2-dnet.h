@@ -124,14 +124,10 @@ struct job {
     std::atomic<int64_t> next[3];
     int64_t cols, blocks, lots, pad, room = 0;
     int64_t down_rows() const { return out->ne[1]; }
-    // a helper can send the first half of the sums while the second half is still being computed
-    std::function<void()> half;
-    std::atomic<int64_t> half_left{0};
-    void half_done(int64_t r) { if (half && r < down_rows() / 2 && half_left.fetch_sub(PIECE, std::memory_order_acq_rel) == PIECE) half(); }
+    sse2ffn::slicer parts;
 
     // one thread, before the rounds; the other threads may start once it is done
     void prepare() {
-        half_left = down_rows() / 2;
         cols = heads * l->dim; blocks = cols / QK_K; lots = (n + LOT - 1) / LOT; pad = split_vectors(n);
         raw.resize((size_t) (pad * 4 * cols));
         fin.resize((size_t) (pad * cols));
@@ -237,7 +233,7 @@ struct job {
     void sums(int64_t unit) {
         const int64_t per = out->ne[1] / PIECE, v0 = unit / per * LOT, r = unit % per * PIECE;
         sse2net_mul(out, q.data() + (size_t) (v0 * blocks) * sizeof(block_q8_K), std::min(LOT, n - v0), sum + v0 * out->ne[1] + r, out->ne[1], r, PIECE);
-        half_done(r);
+        parts.done(sum, out->ne[1], v0, std::min(LOT, n - v0), r);
     }
 };
 
