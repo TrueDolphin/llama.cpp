@@ -6,21 +6,21 @@
 
 This branch makes llama.cpp faster on old x86 processors without AVX, and lets several of them write one answer together. One main machine runs llama.cpp. Each helper computes a share of every layer and sends its part back.
 
-It was built for four AMD A4-3310MX machines (2 cores, SSE3) on a gigabit network. Together they write about 6.9 tokens a second with Qwen3.5-2B Q4_K_M. One of them managed 0.47 with the official download.
+It was built for four AMD A4-3310MX machines (2 cores, SSE3) on a gigabit network. Together they write about 7 tokens a second with Qwen3.5-2B Q4_K_M, and up to 15 when editing code with guessing on. One of them managed 0.47 with the official download.
 
 It is an experiment, tested only with that model on those machines.
 
 ## Speed now
 
-![Writing and reading speed by setup: official download 0.47 and 0.75 tokens a second, own build 0.63 and 0.86, SSE2 routines on one machine 2.69 and 5.91, four machines 6.89 and 17.76](examples/split-helper/speed-now.png)
+![Writing and reading speed by setup: official download 0.47 and 0.75 tokens a second, own build 0.63 and 0.86, SSE2 routines on one machine 2.69 and 5.91, four machines 6.89 and 19.46](examples/split-helper/speed-now.png)
 
-![llama-server on four machines with guessing on: prose 6.78 tokens a second, new code 6.89, editing a README 7.95, editing code 10.76](examples/split-helper/speed-by-task.png)
+![llama-server on four machines with guessing on: prose 6.94 tokens a second, new code 8.35, editing a README 10.52, editing code 15.43](examples/split-helper/speed-by-task.png)
 
-"Guessing" means llama.cpp guesses the next few tokens and checks them all in one go. It helps most when text repeats, as in edits.
+"Guessing" means llama.cpp guesses the next few tokens and checks them all in one go. It helps most when text repeats, as in edits. It does not help prose, which ran at 7.18 without it.
 
 ![Writing speed after 34, 505 and 1,452 tokens of conversation: 6.89, 6.62 and 6.40 tokens a second with the attention layers shared, 6.57, 5.73 and 4.51 with attention on the main machine only](examples/split-helper/speed-by-length.png)
 
-Long conversations hardly slow it down, because the machines also share the work of looking back over earlier text.
+Long conversations hardly slow it down, because the machines also share the work of looking back over earlier text. These runs are from just before the latest change. One run with the current code gave 6.28 after 1,452 tokens.
 
 ## Install
 
@@ -30,7 +30,7 @@ Long conversations hardly slow it down, because the machines also share the work
 - With a single machine, skip the helper steps and leave out the `GGML_SPLIT` lines. The SSE2 routines still work.
 - About 4.5 GB of free memory on the main machine, and a few hundred MB on each helper.
 - git, cmake and a C++ compiler. The tests used Ubuntu 26.04 and gcc 15.2.
-- Optional: a Radeon graphics chip with OpenGL 4.3, access to `/dev/dri`, and the packages `libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1`. It speeds up the last step by a few per cent.
+- Optional: a Radeon graphics chip with OpenGL 4.3, access to `/dev/dri`, and the packages `libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1`. It makes writing a few per cent faster, and 6 to 8 % with guessing on.
 
 ### Build
 
@@ -109,12 +109,13 @@ The task graph above also used a small draft layer. The script that makes that f
 | `GGML_SPLIT_TOP` | main | Each helper returns only its best scores. Off by default |
 | `GGML_SPLIT_OWN_BATCH` | main | Share of the work the main machine keeps. 0.25 suited three helpers, 0.40 two |
 | `GGML_SPLIT_FFN=0`, `GGML_SPLIT_GDN=0`, `GGML_SPLIT_ATTN=0` | main | Share feed-forward blocks, delta-net layers or attention layers matrix by matrix instead of whole |
+| `GGML_SPLIT_EXACT=1` | main | Helpers send their sums as 32-bit numbers instead of 16-bit ones. Slower |
 | `GGML_SPLIT_BUFFER` | both | Network buffer in MB. 0 leaves it to Linux |
 | `GGML_SPLIT_VERIFY=1` | main | Compares every number from the helpers with a local one. Slow |
 | `GGML_SPLIT_LOG=1` | main | Prints timings |
 | `GGML_GPU_SCORE=1` | both | Uses the graphics chip for the last step |
 | `SPLIT_URGENT=1` | helper | Sleeps while waiting, goes first while calculating |
-| `SPLIT_EARLY=1` | helper | Sends the first half of a reply while computing the second |
+| `SPLIT_EARLY=1` | helper | Sends a reply in pieces while computing the rest |
 
 ## What has been done
 
@@ -127,7 +128,7 @@ The base is llama.cpp `b13368`.
 - **SSE2 routines** (`arch/x86/sse2-k.h`). llama.cpp falls back to plain C for Q4_K, Q5_K and Q6_K on processors without AVX. These routines use what the chip does have: 0.63 to 1.45 tokens a second.
 - **8-row layout** (`sse2-repack.h`). Weights are regrouped at load so eight rows are computed together. Reading went from 2.31 to 5.47.
 - **One byte per weight.** Q5_K and Q6_K are unpacked at load, and the next weights are fetched ahead of time. With large memory pages, writing went from 1.86 to 2.69.
-- **Graphics chip** (`sse2-gpu.h`). The last step scores all 248,320 possible tokens. An OpenGL shader does part of it while the processor does the rest: about 7 % faster on one machine.
+- **Graphics chip** (`sse2-gpu.h`). The last step scores all 248,320 possible tokens. An OpenGL shader does part of it while the processor does the rest: about 7 % faster on one machine. It also takes batches, four tokens per pass, which halves their scoring time.
 - **Running state** (`sse2-gdn.h`). Qwen3.5 carries about 18 MB of state, which was copied, changed in four passes and copied back. It is now changed in place, one row at a time: 21.2 to 6.6 ms per token. The idea of skipping the copy comes from [TernaryNet #136](https://github.com/TernaryNet/llama.cpp/pull/136), [PrismML #407](https://github.com/PrismML-Eng/llama.cpp/pull/407) and [llama.cpp #29121](https://github.com/ggml-org/llama.cpp/pull/29121).
 
 ### Sharing the work
@@ -136,13 +137,14 @@ The base is llama.cpp `b13368`.
 - **Fewer trips over the network.** A round trip takes about 0.4 ms, so the number of trips matters more than the amount of data. Two matrices with the same input travel together. A feed-forward block is one trip (`sse2-ffn.h`), and so is a whole delta-net layer (`sse2-dnet.h`, `sse2-net-dnet.h`), which 18 of the model's 24 layers use. The other 6 are normal attention layers, also one trip each. About 49 trips per token remain.
 - **Whole attention layers** (`sse2-attn.h`, `sse2-net-attn.h`). For every new token these layers look back over the whole conversation, which the main machine used to do alone. Now each machine does 2 of the 8 heads and keeps its own copy of the part of the history they need, as plain 32-bit numbers. The main machine still has the complete history, so nothing is lost with a helper. After 1,452 tokens, writing went from 4.51 to 6.40 tokens a second.
 - **Batches are shared too**, which doubled reading speed and made guessing worthwhile.
+- **Smaller and earlier replies.** Sums travel as 16-bit numbers with one scale per 64 rows, half the size of before. Helpers send a reply in up to four pieces while they compute the rest, and put batches of up to 32 tokens first. With graphics chips scoring batches as well, a code edit with guessing went from 10.76 to 15.43 tokens a second.
 - **Helpers sleep while waiting and go first while calculating.** Before, 13 to 18 % of blocks took twice as long, because Linux put both threads on one core or let other programs in. Together with one trip per feed-forward block: 3.90 to about 5.1.
 - **Larger network buffers from the start.** Linux starts small and grows slowly, which held back long prompts right after start: 9.8 to 14.7 tokens a second.
 
 ### Guessing ahead
 
 - Guesses come from repeated text or from a small draft layer. The full model checks them all, so the text is the same with and without guessing.
-- `LLAMA_SPEC_PAY=1` measures whether guessing saves time and mostly stops when it does not. Prose still runs about 5 % slower with it on.
+- `LLAMA_SPEC_PAY=1` measures whether guessing saves time and mostly stops when it does not. Prose still runs about 3 to 5 % slower with it on.
 - llama.cpp adds up attention differently for one token than for several, which could change the text. This branch always does it one way. `GGML_FA_SPLIT_KV=1` brings the old way back.
 
 ### Where the time goes
@@ -160,11 +162,13 @@ Waiting for the helpers is 0.7 to 0.8 ms of each.
 ### How it was checked
 
 - **Routines:** 216,000 answers per format against llama.cpp's plain C, with no mismatches in the exact half and the rest within 0.0002 %.
-- **Delta-net layers and feed-forward blocks:** 27.4 million numbers from the helpers were identical to the main machine's own. With guessing on, a few hundred to a few thousand of 33 to 41 million differed, by at most 0.0000038. The ones looked at all came from the graphics chips.
-- **Attention layers:** the same numbers as llama.cpp's own steps, on random weights and on one machine with the real model. With three helpers, 16.3 million numbers were identical to the main machine's own, and 5.6 million after loading a saved conversation.
-- **Losing a helper** in the middle of an answer, also after 1,452 tokens: the main machine finished it with the same text.
-- **Memory checkers** on the helper: about 4,000 requests on each of three machines, no errors.
-- **Text quality:** sharing whole blocks adds numbers in another order, so the text can differ from one machine's. The effect on a 585-token test was about the same as switching off llama.cpp's flash attention. Sharing whole attention layers too made no clear difference on a 387-word test: -2.03 on average per word, against -2.03 on one machine and -2.02 before.
+- **Delta-net layers and feed-forward blocks**, with 32-bit replies: 27.4 million numbers from the helpers were identical to the main machine's own. With guessing on, a few hundred to a few thousand of 33 to 41 million differed, by at most 0.0000038. The ones looked at all came from the graphics chips.
+- **Attention layers**, with 32-bit replies: the same numbers as llama.cpp's own steps, on random weights and on one machine with the real model. With three helpers, 16.3 million numbers were identical to the main machine's own, and 5.6 million after loading a saved conversation.
+- **16-bit replies:** 6.3 million numbers compared, with the main machine rounding its own the same way. 49 differed, all of them scores of possible tokens, by at most 0.0000019.
+- **Batches on the graphics chips:** 72 comparisons with the processor on three helpers, the same best token every time.
+- **Losing a helper** in the middle of an answer: the main machine finished it with the same text. An earlier version also passed this after 1,452 tokens.
+- **Memory checkers** on the helper: about 1,500 requests on each of three machines without the graphics chips, no errors. An earlier version ran about 4,000.
+- **Text quality:** sharing whole blocks adds numbers in another order, so the text can differ from one machine's. The effect on a 585-token test was about the same as switching off llama.cpp's flash attention. Sharing whole attention layers too made no clear difference on a 387-word test: -2.03 on average per word, against -2.03 on one machine and -2.02 before. Rounding to 16 bits can change words too, but showed no measurable loss: +0.006 ± 0.008 per word against 32 bits over 701 words, and +0.004 ± 0.008 against one machine over 526.
 
 ### Tried without gain
 
