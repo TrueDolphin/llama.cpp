@@ -1,103 +1,169 @@
-# llama.cpp
+# llama.cpp on several old PCs
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+**This is an unofficial fork of [llama.cpp](https://github.com/ggml-org/llama.cpp).** llama.cpp is a free, open-source program written in C and C++ that runs AI language models on your own computer, with or without a graphics card. For the official version, its downloads and its documentation, go to [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). Please don't report problems with this branch to them.
 
-<div align="center">
+## What this branch adds
 
-<b>LLM inference in C/C++</b>
+This branch makes llama.cpp faster on old x86 processors without AVX, and lets several of them write one answer together. One main machine runs llama.cpp. Each helper computes a share of every layer and sends its part back.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+It was built for four AMD A4-3310MX machines (2 cores, SSE3) on a gigabit network. Together they write about 6.2 tokens a second with Qwen3.5-2B Q4_K_M. One of them managed 0.47 with the official download.
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+It is an experiment, tested only with that model on those machines.
 
-</div>
+## Speed now
 
-## Description
+![Writing and reading speed by setup: official download 0.47 and 0.75 tokens a second, own build 0.63 and 0.86, SSE2 routines on one machine 2.69 and 5.91, four machines 6.23 and 16.58](examples/split-helper/speed-now.png)
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+![llama-server on four machines with guessing on: prose 5.89 tokens a second, new code 6.48, editing a README 6.41, editing code 7.61](examples/split-helper/speed-by-task.png)
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+"Guessing" means llama.cpp guesses the next few tokens and checks them all in one go. It helps most when text repeats, as in edits.
 
-## Quick start
+## Install
 
-A few options to get `llama.cpp` installed on your machine:
+### What you need
 
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+- Two or more x86-64 Linux machines on a **private** network. The helpers have no password and no encryption.
+- With a single machine, skip the helper steps and leave out the `GGML_SPLIT` lines. The SSE2 routines still work.
+- About 4.5 GB of free memory on the main machine, and a few hundred MB on each helper.
+- git, cmake and a C++ compiler. The tests used Ubuntu 26.04 and gcc 15.2.
+- Optional: a Radeon graphics chip with OpenGL 4.3, access to `/dev/dri`, and the packages `libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1`. It speeds up the last step by a few per cent.
 
-# powershell
-irm https://llama.app/install.ps1 | iex
-```
+### Build
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed:
+Build once, then copy `split-helper` to the helpers. The main program and the helpers must come from the same commit.
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
+git clone --depth 1 --branch sse2-cluster-split https://github.com/TrueDolphin/llama.cpp
+cd llama.cpp
 
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
+  -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_BMI2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF \
+  -DCMAKE_C_FLAGS=-march=amdfam10 -DCMAKE_CXX_FLAGS=-march=amdfam10
+cmake --build build --target llama-server -j2
+
+g++ -O3 -march=amdfam10 -fopenmp -std=c++17 -Iggml/include -Iggml/src -Iggml/src/ggml-cpu \
+  examples/split-helper/split-helper.cpp \
+  $(find build -name libggml-cpu.a) $(find build -name libggml.a) $(find build -name libggml-base.a) \
+  -lm -lpthread -ldl -o split-helper
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+- `-march=amdfam10` fits AMD processors of that generation. Other processors need another value, and are untested.
+- These options leave out the server's web page.
+- If a helper says `libgomp.so.1` is missing, install `libgomp1` there.
 
-## Documentation
+### Run the helpers
 
-#### Tools
+On each helper:
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+```sh
+GLIBC_TUNABLES=glibc.malloc.hugetlb=1 GOMP_SPINCOUNT=20000 GGML_GPU_SCORE=1 \
+  SPLIT_URGENT=1 SPLIT_EARLY=1 ./split-helper 7777
+```
 
-#### Development
+Leave out `GGML_GPU_SCORE=1` if there is no suitable graphics chip.
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+The helper asks Linux for a higher priority (`CAP_SYS_NICE`), and both sides ask for larger network buffers (`CAP_NET_ADMIN`). Without these permissions it still works, but slower. The tests ran in privileged containers.
 
-## Contributing
+### Run the main machine
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+Put in your helpers' addresses:
 
-## Acknowledgements
+```sh
+export GGML_SPLIT=192.0.2.1:7777,192.0.2.2:7777,192.0.2.3:7777
+export GGML_SPLIT_TOP=128 GGML_SPLIT_LAG=1e6 GGML_SPLIT_OWN_BATCH=.25
+export GGML_GPU_SCORE=1 GGML_GPU_SCORE_MAX=0.2          # only with a graphics chip
+export GLIBC_TUNABLES=glibc.malloc.hugetlb=1 GOMP_CPU_AFFINITY="0 1"
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+./build/bin/llama-server -m Qwen3.5-2B-Q4_K_M.gguf -t 2 -c 8192 -np 1 --cache-ram 512 --ctx-checkpoints 4
+```
+
+The helpers receive their share of the model from the main machine at start.
+
+To guess ahead from repeated text, which suits editing, run `export LLAMA_SPEC_PAY=1` first (guess only while it saves time) and add this to the `llama-server` line:
+
+```sh
+--spec-type ngram-simple --spec-ngram-simple-size-n 8 --spec-ngram-simple-size-m 15
+```
+
+The task graph above also used a small draft layer. The script that makes that file is not in this branch.
+
+### Limits
+
+- **Leave out `GGML_SPLIT_TOP`** if you use grammars, JSON mode, repetition penalties, logit bias or a top-k above 128. With it, each helper returns only its 128 best scores.
+- One conversation at a time (`-np 1`) and no LoRA. Otherwise the delta-net layers are shared matrix by matrix, which is slower.
+- The graphics chip step handles only this model's output table (Q6_K, 2048 columns).
+- If a helper is lost, the main machine carries on alone, and slower.
+- One helper crashed once during testing. A hardware fault is suspected, not proven.
+
+### Settings
+
+| Setting | Where | What it does |
+|---|---|---|
+| `GGML_SPLIT` | main | Helper addresses. Without it nothing is shared |
+| `GGML_SPLIT_TOP` | main | Each helper returns only its best scores. Off by default |
+| `GGML_SPLIT_OWN_BATCH` | main | Share of the work the main machine keeps. 0.25 suited three helpers, 0.40 two |
+| `GGML_SPLIT_FFN=0`, `GGML_SPLIT_GDN=0` | main | Share feed-forward blocks or delta-net layers matrix by matrix instead of whole |
+| `GGML_SPLIT_BUFFER` | both | Network buffer in MB. 0 leaves it to Linux |
+| `GGML_SPLIT_VERIFY=1` | main | Compares every number from the helpers with a local one. Slow |
+| `GGML_SPLIT_LOG=1` | main | Prints timings |
+| `GGML_GPU_SCORE=1` | both | Uses the graphics chip for the last step |
+| `SPLIT_URGENT=1` | helper | Sleeps while waiting, goes first while calculating |
+| `SPLIT_EARLY=1` | helper | Sends the first half of a reply while computing the second |
+
+## What has been done
+
+![Writing speed after each step, from 0.47 tokens a second with the official download to 6.23 with everything on four machines](examples/split-helper/speed-steps.png)
+
+The base is llama.cpp `b13368`.
+
+### Faster on one machine
+
+- **SSE2 routines** (`arch/x86/sse2-k.h`). llama.cpp falls back to plain C for Q4_K, Q5_K and Q6_K on processors without AVX. These routines use what the chip does have: 0.63 to 1.45 tokens a second.
+- **8-row layout** (`sse2-repack.h`). Weights are regrouped at load so eight rows are computed together. Reading went from 2.31 to 5.47.
+- **One byte per weight.** Q5_K and Q6_K are unpacked at load, and the next weights are fetched ahead of time. With large memory pages, writing went from 1.86 to 2.69.
+- **Graphics chip** (`sse2-gpu.h`). The last step scores all 248,320 possible tokens. An OpenGL shader does part of it while the processor does the rest: about 7 % faster on one machine.
+- **Running state** (`sse2-gdn.h`). Qwen3.5 carries about 18 MB of state, which was copied, changed in four passes and copied back. It is now changed in place, one row at a time: 21.2 to 6.6 ms per token. The idea of skipping the copy comes from [TernaryNet #136](https://github.com/TernaryNet/llama.cpp/pull/136), [PrismML #407](https://github.com/PrismML-Eng/llama.cpp/pull/407) and [llama.cpp #29121](https://github.com/ggml-org/llama.cpp/pull/29121).
+
+### Sharing the work
+
+- **Every large matrix is divided by rows** (`sse2-net.h`). Each machine computes a block and the main machine puts the parts together.
+- **Fewer trips over the network.** A round trip takes about 0.4 ms, so the number of trips matters more than the amount of data. Two matrices with the same input travel together. A feed-forward block is one trip (`sse2-ffn.h`), and so is a whole delta-net layer (`sse2-dnet.h`, `sse2-net-dnet.h`), which 18 of the model's 24 layers use. About 55 trips per token remain.
+- **Batches are shared too**, which doubled reading speed and made guessing worthwhile.
+- **Helpers sleep while waiting and go first while calculating.** Before, 13 to 18 % of blocks took twice as long, because Linux put both threads on one core or let other programs in. Together with one trip per feed-forward block: 3.90 to about 5.1.
+- **Larger network buffers from the start.** Linux starts small and grows slowly, which held back long prompts right after start: 9.8 to 14.7 tokens a second.
+
+### Guessing ahead
+
+- Guesses come from repeated text or from a small draft layer. The full model checks them all, so the text is the same with and without guessing.
+- `LLAMA_SPEC_PAY=1` measures whether guessing saves time and mostly stops when it does not. Prose still runs about 6 % slower with it on.
+- llama.cpp adds up attention differently for one token than for several, which could change the text. This branch always does it one way. `GGML_FA_SPLIT_KV=1` brings the old way back.
+
+### Where the time goes
+
+Average per pass, about 200 ms:
+
+| Part | Time |
+|---|---|
+| 24 feed-forward blocks | 90 ms |
+| 18 delta-net layers | 63 ms |
+| 6 normal attention layers | about 26 ms |
+| Scoring the possible tokens | 17 ms |
+| The rest | under 5 ms |
+
+The attention layers are the last part still shared matrix by matrix.
+
+### How it was checked
+
+- **Routines:** 216,000 answers per format against llama.cpp's plain C, with no mismatches in the exact half and the rest within 0.0002 %.
+- **Helpers:** 27.4 million numbers from the helpers were identical to the main machine's own. With guessing on, a few hundred to a few thousand of 33 to 41 million differed, by at most 0.0000038. The ones looked at all came from the graphics chips.
+- **Losing a helper** in the middle of an answer: the main machine finished it with the same text.
+- **Memory checkers** on the helper: 2,307 requests, no errors.
+- **Text quality:** sharing whole blocks adds numbers in another order, so the text can differ from one machine's. The effect on a 585-token test was about the same as switching off llama.cpp's flash attention.
+
+### Tried without gain
+
+- UDP instead of TCP: 3.64 against 3.71 tokens a second.
+- Shorter interrupt delays on the network cards, and keeping the processors out of deep sleep.
+- Graphics chips for the layers: the hand-off takes longer than the work.
+- Pinning the helpers' threads to cores. On the main machine it does help.
