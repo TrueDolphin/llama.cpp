@@ -1,0 +1,380 @@
+// Holds blocks of rows of a llama.cpp model's matrices and multiplies them for the main machine (see sse2-net.h).
+// usage: split-helper port      (weights arrive from the main machine; SPLIT_SPIN_MS sets the polling time)
+// No authentication: listen only on a private network.
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "repack.h"
+#include "sse2-dnet.h"
+
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include <omp.h>
+#include <sched.h>
+
+extern "C" bool sse2net_mul(const struct ggml_tensor * t, const void * act, int64_t n, float * out, int64_t stride, int64_t first, int64_t count);
+// graphics chip, in sse2-gpu.h: begin returns how many of the last rows it took (0 unless this is the output block)
+extern "C" int64_t sse2gpu_begin(const struct ggml_tensor * t, const void * act, int64_t pool);
+extern "C" void sse2gpu_finish(float * dst);
+extern "C" void sse2gpu_warm();
+
+struct held { ggml_context * ctx; ggml_backend_buffer_t buf; ggml_tensor * t; };
+
+static int spin_ms = 20;
+
+// read one matrix block and let ggml reorder it exactly as llama.cpp does at load
+static bool load(int fd, const split_msg & m, std::vector<held> & mats) {
+    const size_t row = ggml_row_size((ggml_type) m.type, (int64_t) m.ncols);
+    std::vector<uint8_t> raw((size_t) m.rows * row);
+    if (m.id != mats.size() || !split_recv(fd, raw.data(), raw.size())) return false;
+    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+    held h = {};
+    h.ctx = ggml_init(ip);
+    h.t   = ggml_new_tensor_2d(h.ctx, (ggml_type) m.type, (int64_t) m.ncols, (int64_t) m.rows);
+    h.buf = ggml_backend_alloc_ctx_tensors_from_buft(h.ctx, ggml_backend_cpu_repack_buffer_type());
+    if (!h.buf) return false;
+    ggml_backend_tensor_set(h.t, raw.data(), 0, raw.size());
+    mats.push_back(h);
+    return true;
+}
+
+// some rows of one block for n vectors, in small pieces so an interrupted thread doesn't hold up the reply
+static void score(const held & h, const void * act, int64_t n, float * out, int64_t first, int64_t rows) {
+    const int64_t gpu = n == 1 && first + rows == h.t->ne[1] ? sse2gpu_begin(h.t, act, rows) : 0; // the chip does single tokens only
+    const int64_t count = rows - gpu, piece = std::max<int64_t>(8, count / 16 / 8 * 8);
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(2)
+    for (int64_t a = 0; a < count; a += piece) {
+        sse2net_mul(h.t, act, n, out + a, rows, first + a, std::min(piece, count - a));
+    }
+    if (gpu) sse2gpu_finish(out - first);
+}
+
+// this helper's slice of a whole feed-forward block for n vectors
+static void ffn_slice(sse2ffn::job & j, const held & up, const held & gate, const held & down, const char * act, int64_t n, float * out) {
+    j.up = up.t; j.gate = gate.t; j.down = down.t; j.first = 0; j.cols = down.t->ne[0]; j.n = n; j.act = act; j.out = out;
+    j.prepare();
+    #pragma omp parallel num_threads(2)
+    {
+        #pragma omp for schedule(dynamic, 1)
+        for (int64_t i = 0; i < j.units1(); i++) j.run1(i);
+        #pragma omp for schedule(dynamic, 1)
+        for (int64_t i = 0; i < j.units2(); i++) j.run2(i);
+    }
+}
+
+// this helper's heads of a delta-net layer, with their running state
+struct dnet {
+    sse2dnet::layer l;
+    uint32_t in, z, out;
+    std::vector<float> small, state; // eps, norm and convolution weights
+};
+
+static bool dnet_set(int fd, const split_msg & m, const std::vector<held> & mats, std::vector<dnet> & nets) {
+    const int64_t heads = m.n, dim = m.top, taps = m.also, pend = m.unused, wide = heads * dim;
+    if (m.id > nets.size() || m.first >= mats.size() || m.first2 >= mats.size() || m.count >= mats.size() || heads < 1 || heads > 4096 || dim < 32 || dim > QK_K || QK_K % dim || taps < 1 || taps > 64 || pend > 4096) return false;
+    const bool one = m.first2 == m.first; // q, k, v and z in one matrix
+    if (mats[m.first].t->ne[1] != (one ? 4 : 3) * wide || (!one && (mats[m.first2].t->ne[1] != wide || mats[m.first2].t->ne[0] != mats[m.first].t->ne[0])) || mats[m.count].t->ne[0] != wide || mats[m.count].t->ne[1] % sse2ffn::PIECE) return false;
+    if (m.id == nets.size()) nets.emplace_back();
+    dnet & d = nets[m.id];
+    d.in = m.first; d.z = m.first2; d.out = m.count;
+    d.small.resize((size_t) (1 + dim + taps * 3 * wide));
+    if (!split_recv(fd, d.small.data(), d.small.size() * sizeof(float))) return false;
+    d.l.eps = d.small[0]; d.l.norm = d.small.data() + 1; d.l.ker = d.l.norm + dim;
+    d.l.all = heads; d.l.dim = dim; d.l.taps = taps; d.l.pend = pend;
+    d.state.assign(d.l.floats(), 0.0f);
+    d.l.place(d.state.data());
+    return true;
+}
+
+static void dnet_run(sse2dnet::job & j) {
+    j.prepare();
+    #pragma omp parallel num_threads(2)
+    {
+        j.round1();
+        #pragma omp barrier
+        j.round2();
+        #pragma omp barrier
+        j.round3();
+    }
+}
+
+// the k highest of count scores, kept in a min-heap whose front is the smallest of them
+static void pick_top(const float * out, size_t count, size_t k, std::vector<split_hit> & h) {
+    const auto above = [](const split_hit & a, const split_hit & b) { return a.score > b.score; };
+    h.clear();
+    for (uint32_t i = 0; i < count; i++) {
+        if (h.size() < k) {
+            h.push_back({ i, out[i] });
+            std::push_heap(h.begin(), h.end(), above);
+        } else if (out[i] > h.front().score) {
+            std::pop_heap(h.begin(), h.end(), above);
+            h.back() = { i, out[i] };
+            std::push_heap(h.begin(), h.end(), above);
+        }
+    }
+}
+
+// SPLIT_URGENT=1: both threads sleep while waiting and go before ordinary programs while they calculate.
+// SPLIT_URGENT=2: they stay awake between the blocks of an answer, but at the lowest priority, so anything else on the machine goes first.
+// Only for a few vectors at a time (some ms), so the machine's other work always gets its turn; long batches run as usual.
+static int threads[2], urgent_now = 0, urgent_on = 0;
+static bool early_on = false; // SPLIT_EARLY=1: the first half of a reply leaves while the second is being computed
+
+enum { USUAL = 0, FIRST = 1, LAST = 2 };
+static void urgent(int how) {
+    if (!urgent_on || how == urgent_now) return;
+    sched_param p = {};
+    p.sched_priority = how == FIRST ? 1 : 0;
+    for (int t : threads) if (sched_setscheduler(t, how == FIRST ? SCHED_FIFO : how == LAST ? SCHED_IDLE : SCHED_OTHER, &p) != 0) { perror("helper: urgent"); urgent_on = 0; return; }
+    urgent_now = how;
+}
+
+// ask the scheduler for full clock speed whenever these threads run, so short bursts after a wait aren't slow
+struct split_sched_attr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t runtime, deadline, period; uint32_t util_min, util_max; };
+
+static void boost_all() {
+    int bad = 0;
+    #pragma omp parallel num_threads(2) reduction(+ : bad)
+    {
+        threads[omp_get_thread_num()] = (int) syscall(SYS_gettid);
+        split_sched_attr a = {};
+        a.size     = sizeof(a);
+        a.flags    = 0x08 | 0x10 | 0x20; // keep policy, keep parameters, set minimum utilisation
+        a.util_min = 1024;
+        if (syscall(SYS_sched_setattr, 0, &a, 0) != 0) bad++;
+    }
+    fprintf(stderr, "helper: full-speed hint %s\n", bad ? "refused" : "set");
+}
+
+static void serve(int fd) {
+    std::vector<held> mats;
+    std::vector<uint8_t> act;
+    std::vector<float> out;
+    std::vector<split_hit> hits, all;
+    sse2ffn::job job;
+    std::vector<dnet> nets;
+    sse2dnet::job heads;
+    std::vector<float> gb, layers; // gates then betas; ms per delta-net layer, single tokens
+    std::vector<float> times; // ms per shared layer matrix (not the output one)
+    std::vector<float> blocks; // ms per feed-forward block, single tokens
+    long long n = 0;
+    double ms = 0, bytes = 0;
+    split_msg m;
+    size_t have = 0, sent = 0; // bytes of the request read so far; floats of the reply sent early
+    bool lost = false;
+    // for a single token: sends the first half of the sums once they are there, called by whichever thread finishes them
+    const auto early = [&](int64_t total, int64_t rows, int64_t t0) -> std::function<void()> {
+        sent = 0;
+        if (!early_on || total != 1) return nullptr;
+        return [&, rows, t0] {
+            const split_head h = { (uint32_t) rows, (float) ((ggml_time_us() - t0) / 1e3) };
+            sent = (size_t) rows / 2;
+            if (!split_send2(fd, &h, sizeof(h), out.data(), sent * sizeof(float))) lost = true;
+        };
+    };
+    // the sums of k tokens of a request for total, less what is on its way already
+    const auto answer_rest = [&](int64_t total, int64_t k, int64_t rows, int64_t from, double ms1) {
+        const split_head h = { (uint32_t) (total * rows), (float) (ms1 * (double) total / (double) k) };
+        return !lost && split_send2(fd, &h, from || sent ? 0 : sizeof(h), out.data() + sent, (out.size() - sent) * sizeof(float), (char *) act.data(), &have, act.size());
+    };
+    const auto next = [&] {
+        if (urgent_on == 2 && urgent_now == FIRST) urgent(LAST);
+        return split_recv(fd, &m, sizeof(m), mats.empty() ? 0 : spin_ms) && m.magic == SPLIT_MAGIC;
+    };
+    while (next()) {
+        if (m.kind == SPLIT_LOAD) {
+            if (!load(fd, m, mats)) { fprintf(stderr, "helper: loading matrix %u failed\n", m.id); break; }
+            bytes += (double) ggml_nbytes(mats.back().t);
+            continue;
+        }
+        if (m.kind == SPLIT_SYNC) {
+            const split_head h = { (uint32_t) mats.size(), 0 };
+            sse2gpu_warm(); // set the chip up now, not during the first multiplication
+            fprintf(stderr, "helper: holding %zu matrices, %.0f MB of weights\n", mats.size(), bytes / 1e6);
+            if (!split_send(fd, &h, sizeof(h))) break;
+            continue;
+        }
+        if (m.kind == SPLIT_FFN || m.kind == SPLIT_RUN || m.kind == SPLIT_DNET) urgent(m.n <= 8 ? FIRST : USUAL);
+        if (m.kind == SPLIT_DNET_SET) {
+            if (!dnet_set(fd, m, mats, nets)) { fprintf(stderr, "helper: delta-net layer %u refused\n", m.id); break; }
+            continue;
+        }
+        if (m.kind == SPLIT_DNET_PUT) {
+            if (m.id >= nets.size() || !split_recv(fd, nets[m.id].state.data(), nets[m.id].state.size() * sizeof(float))) break;
+            continue;
+        }
+        if (m.kind == SPLIT_DNET_GET) {
+            if (m.id >= nets.size()) break;
+            const split_head h = { (uint32_t) nets[m.id].state.size(), 0 };
+            if (!split_send2(fd, &h, sizeof(h), nets[m.id].state.data(), nets[m.id].state.size() * sizeof(float))) break;
+            continue;
+        }
+        if (m.kind == SPLIT_DNET) {
+            if (m.id >= nets.size() || m.n < 1 || m.n > 65536 || m.first > nets[m.id].l.pend) break;
+            dnet & d = nets[m.id];
+            const int64_t total = m.n, H = d.l.all;
+            const bool keep = m.top & 1;
+            if (keep && total > d.l.pend) break;
+            if (m.top & 2) std::fill(d.state.begin(), d.state.end(), 0.0f);
+            gb.resize((size_t) (2 * total * H));
+            if (!split_recv(fd, gb.data(), gb.size() * sizeof(float), spin_ms)) break;
+            heads.l = &d.l; heads.out = mats[d.out].t; heads.first = 0; heads.heads = H; heads.last = true; heads.keep = keep; heads.step = H;
+            d.l.in = mats[d.in].t; d.l.z = mats[d.z].t;
+            const size_t vec = (size_t) (d.l.in->ne[0] / QK_K) * sizeof(block_q8_K);
+            const int64_t group = split_dnet_group(total, keep), rows = heads.out->ne[1];
+            act.resize((size_t) split_vectors(total) * vec);
+            have = 0;
+            bool ok = true;
+            for (int64_t from = 0; ok && from < total; from += group) { // each group is answered before the next one is computed
+                const int64_t k = std::min(group, total - from);
+                const size_t want = (size_t) split_vectors(from + k) * vec;
+                if (have < want) {
+                    if (!split_recv(fd, act.data() + have, want - have, spin_ms)) { ok = false; break; }
+                    have = want;
+                }
+                const int64_t t0 = ggml_time_us();
+                out.resize((size_t) (k * rows));
+                heads.n = k; heads.n_rep = from ? 0 : m.first;
+                heads.act  = (const char *) act.data() + (size_t) from * vec;
+                heads.gate = gb.data() + from * H;
+                heads.beta = heads.gate + total * H;
+                heads.sum  = out.data();
+                heads.half = early(total, rows, t0);
+                dnet_run(heads);
+                const double ms1 = (ggml_time_us() - t0) / 1e3;
+                ok = answer_rest(total, k, rows, from, ms1);
+                ms += ms1;
+                if (total == 1) layers.push_back((float) ms1);
+            }
+            if (!ok) break;
+            n++;
+            continue;
+        }
+        if (m.kind == SPLIT_FFN) {
+            if (m.id >= mats.size() || m.first >= mats.size() || m.count >= mats.size() || m.n < 1 || m.n > 65536) break;
+            const held & down = mats[m.id], & up = mats[m.first], & gate = mats[m.count];
+            if (up.t->ne[1] != down.t->ne[0] || !ggml_are_same_shape(up.t, gate.t)) break;
+            const size_t vec = (size_t) (up.t->ne[0] / QK_K) * sizeof(block_q8_K);
+            const int64_t total = m.n, group = split_group(total), rows = down.t->ne[1];
+            act.resize((size_t) split_vectors(total) * vec);
+            have = 0;
+            bool ok = true;
+            for (int64_t from = 0; ok && from < total; from += group) { // each group is answered before the next one is computed
+                const int64_t k = std::min(group, total - from);
+                const size_t want = (size_t) split_vectors(from + k) * vec;
+                if (have < want) {
+                    if (!split_recv(fd, act.data() + have, want - have, spin_ms)) { ok = false; break; }
+                    have = want;
+                }
+                const int64_t t0 = ggml_time_us();
+                out.resize((size_t) (k * rows));
+                job.half = early(total, rows, t0);
+                ffn_slice(job, up, gate, down, (const char *) act.data() + (size_t) from * vec, k, out.data());
+                const double ms1 = (ggml_time_us() - t0) / 1e3;
+                ok = answer_rest(total, k, rows, from, ms1);
+                ms += ms1;
+                if (total == 1) blocks.push_back((float) ms1);
+            }
+            if (!ok) break;
+            n++;
+            continue;
+        }
+        if (m.kind != SPLIT_RUN || m.id >= mats.size()) break;
+        const held & w = mats[m.id];
+        if (m.n < 1 || m.n > 65536) break;
+        const size_t vec = (size_t) (w.t->ne[0] / QK_K) * sizeof(block_q8_K);
+        act.resize((size_t) split_vectors(m.n) * vec);
+        have = 0;
+        if (m.also > mats.size() || (m.also && mats[m.also - 1].t->ne[0] != w.t->ne[0])) break;
+        // one reply per matrix, in order; the first goes out before the second is computed
+        const auto answer = [&](const held & x, uint32_t top, int64_t first, int64_t count) {
+            if (count < 1 || first + count > x.t->ne[1] || first % 8 || count % 8) return false;
+            const int64_t total = m.n, group = split_group(total);
+            double took = 0;
+            for (int64_t from = 0; from < total; from += group) { // each group is answered before the next one is computed
+                const int64_t k = std::min(group, total - from);
+                const size_t want = (size_t) split_vectors(from + k) * vec;
+                if (have < want) {
+                    if (!split_recv(fd, act.data() + have, want - have, spin_ms)) return false;
+                    have = want;
+                }
+                const int64_t t0 = ggml_time_us();
+                out.resize((size_t) (k * count));
+                score(x, act.data() + (size_t) from * vec, k, out.data(), first, count);
+                all.clear();
+                for (int64_t j = 0; top && j < k; j++) {
+                    pick_top(out.data() + j * count, (size_t) count, top, hits);
+                    all.insert(all.end(), hits.begin(), hits.end());
+                }
+                const double ms1 = (ggml_time_us() - t0) / 1e3;
+                took += ms1;
+                const size_t each = top ? (size_t) std::min<int64_t>(top, count) : (size_t) count;
+                const split_head h = { (uint32_t) ((size_t) total * each), (float) (ms1 * (double) total / (double) k) }; // time estimated from the first group
+                const void * data  = top ? (const void *) all.data() : (const void *) out.data();
+                const size_t bytes = top ? all.size() * sizeof(split_hit) : out.size() * sizeof(float);
+                if (!split_send2(fd, &h, from ? 0 : sizeof(h), data, bytes, (char *) act.data(), &have, act.size())) return false;
+            }
+            if (!top && total == 1 && out.size() < 50000) times.push_back((float) took);
+            ms += took;
+            n++;
+            return true;
+        };
+        if (!answer(w, m.top, m.first, m.count)) break;
+        if (m.also && !answer(mats[m.also - 1], 0, m.first2, m.count2)) break;
+    }
+    urgent(USUAL);
+    if (n) fprintf(stderr, "helper: last request: magic %08x kind %u id %u n %u first %u count %u also %u, errno %d\n", m.magic, m.kind, m.id, m.n, m.first, m.count, m.also, errno);
+    if (n) fprintf(stderr, "helper: done, %lld multiplications, %.2f ms each, %.0f ms in all\n", n, ms / n, ms);
+    const auto spread = [](const char * what, std::vector<float> & t) {
+        if (t.empty()) return;
+        std::sort(t.begin(), t.end());
+        const size_t c = t.size();
+        fprintf(stderr, "helper: %s: median %.2f, 90%% %.2f, 99%% %.2f, worst %.2f ms\n", what, t[c / 2], t[c * 9 / 10], t[c * 99 / 100], t.back());
+    };
+    spread("layer matrices", times);
+    spread("feed-forward blocks", blocks);
+    spread("delta-net layers", layers);
+    for (auto & h : mats) {
+        ggml_backend_buffer_free(h.buf);
+        ggml_free(h.ctx);
+    }
+}
+
+int main(int argc, char ** argv) {
+    if (argc != 2) { fprintf(stderr, "usage: %s port\n", argv[0]); return 2; }
+    ggml_backend_cpu_init(); // fills the half-float table the kernels read
+    ggml_time_init();
+    if (getenv("SPLIT_URGENT") && atoi(getenv("SPLIT_URGENT"))) { urgent_on = atoi(getenv("SPLIT_URGENT")); if (urgent_on == 1) spin_ms = 0; }
+    early_on = getenv("SPLIT_EARLY") && atoi(getenv("SPLIT_EARLY"));
+    if (getenv("SPLIT_SPIN_MS")) spin_ms = atoi(getenv("SPLIT_SPIN_MS"));
+    if (getenv("SPLIT_NICE") && setpriority(PRIO_PROCESS, 0, atoi(getenv("SPLIT_NICE"))) != 0) perror("helper: priority"); // before the threads start
+    boost_all();
+    const int one = 1, ls = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (!split_buffers(ls)) fprintf(stderr, "helper: no permission for large network buffers, long prompts may read slower\n");
+    sockaddr_in a = {};
+    a.sin_family      = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port        = htons((uint16_t) atoi(argv[1]));
+    if (bind(ls, (sockaddr *) &a, sizeof(a)) != 0 || listen(ls, 1) != 0) { perror("helper: listen"); return 1; }
+    fprintf(stderr, "helper: ready on port %s\n", argv[1]);
+    for (;;) {
+        const int fd = accept(ls, nullptr, nullptr);
+        if (fd < 0) continue;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        const timeval idle = { 900, 0 }; // drop a caller that vanished without closing
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle));
+        serve(fd);
+        close(fd);
+    }
+}

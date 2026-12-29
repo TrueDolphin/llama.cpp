@@ -757,6 +757,10 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+#if defined(__SSE2__) && !defined(__AVX__) && defined(__linux__)
+extern "C" const struct ggml_split_dnet * sse2dnet_api(void);
+#endif
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
@@ -781,6 +785,11 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;
     }
+#if defined(__SSE2__) && !defined(__AVX__) && defined(__linux__)
+    if (strcmp(name, "ggml_split_dnet") == 0) {
+        return (void *)sse2dnet_api();
+    }
+#endif
 
     // threadpool - TODO:  move to ggml-base
     if (strcmp(name, "ggml_threadpool_new") == 0) {

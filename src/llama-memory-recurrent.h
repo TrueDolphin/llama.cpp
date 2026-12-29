@@ -4,9 +4,14 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
+#include "ggml-split-dnet.h"
+
 #include <map>
 #include <set>
 #include <vector>
+
+// delta-net layers shared with other machines, which keep part of the state; null if the CPU backend doesn't support it
+const ggml_split_dnet * llama_split_dnet();
 
 //
 // llama_memory_recurrent
@@ -28,7 +33,7 @@ public:
                          bool   rs_replay,
         const layer_filter_cb & filter);
 
-    ~llama_memory_recurrent() = default;
+    ~llama_memory_recurrent();
 
     //
     // llama_memory_i

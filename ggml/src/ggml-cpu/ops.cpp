@@ -9625,7 +9625,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    // one token summed in parts and several in one pass differ in the last bits: written text would depend on the guesses
+    static const bool split_kv = [] { const char * e = getenv("GGML_FA_SPLIT_KV"); return e && e[0] == '1'; }();
+    const bool use_split_kv_path = split_kv && !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
@@ -11293,13 +11295,26 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 }
 
 // ggml_compute_forward_gated_delta_net
+
+#if defined(__SSE3__) && !defined(__AVX__)
+#include "sse2-gdn.h"
+bool sse2gdn_can_store(const ggml_tensor * dst) {
+    static const bool on = [] { const char * e = getenv("GGML_GDN_ROWS"); return !e || e[0] != '0'; }();
+    const int64_t n = dst->src[2]->ne[0];
+    return on && dst->src[0]->type == GGML_TYPE_F32 && ggml_get_op_params_i32(dst, 0) == 1 && dst->src[3]->ne[0] == 1 &&
+        n % 32 == 0 && n <= SSE2GDN_MAX_ROW;
+}
+#else
+bool sse2gdn_can_store(const ggml_tensor *) { return false; }
+#endif
 // T: type of q, k and v
 template <typename T>
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
     ggml_tensor * dst,
     int64_t ir0,
-    int64_t ir1) {
+    int64_t ir1,
+    float * cells) { // where the new state goes, or null for the node's own memory
 
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
@@ -11389,6 +11404,37 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
+
+#if defined(__SSE3__) && !defined(__AVX__)
+        if constexpr (!convert_qkv) {
+            if (sse2gdn_can_store(dst)) {
+                static thread_local std::vector<sse2gdn_token> rep, tok;
+                const int64_t n_r = src_pk ? ((const int32_t *) src_n_rep->data)[iv3] : 0;
+                GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
+                rep.resize(n_r);
+                tok.resize(n_tokens);
+                for (int64_t t = 0; t < n_r; t++) {
+                    const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
+                    rep[t].k    = (const float *) ((const char *) src_pk->data + iv3*src_pk->nb[3] + ik1*src_pk->nb[1] + t*src_pk->nb[2]);
+                    rep[t].v    = (const float *) ((const char *) src_pv->data + iv3*src_pv->nb[3] + iv1*src_pv->nb[1] + t*src_pv->nb[2]);
+                    rep[t].g    = expf(*(const float *) (pgb + t*src_pgb->nb[2]));
+                    rep[t].beta = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
+                }
+                for (int64_t t = 0; t < n_tokens; t++) {
+                    tok[t].q    = (const float *) ((const char *) src_q->data + iq3*nbq3 + t*nbq2 + iq1*nbq1);
+                    tok[t].k    = (const float *) ((const char *) src_k->data + ik3*nbk3 + t*nbk2 + ik1*nbk1);
+                    tok[t].v    = (const float *) ((const char *) src_v->data + iv3*nbv3 + t*nbv2 + iv1*nbv1);
+                    tok[t].g    = expf(*(const float *) ((const char *) src_g->data + iv3*nbg3 + t*nbg2 + iv1*nbg1));
+                    tok[t].beta = *(const float *) ((const char *) src_beta->data + iv3*nbb3 + t*nbb2 + iv1*nbb1);
+                    tok[t].out  = attn_out_base + (iv3*n_tokens*H + t*H + iv1)*S_v;
+                }
+                sse2gdn_head(S_v, state_in_base + iv3*state_seq_stride + iv1*S_v*S_v, (cells ? cells : state_out_base) + (iv3*H + iv1)*S_v*S_v,
+                    keep, rep.data(), n_r, tok.data(), n_tokens, scale);
+                continue;
+            }
+        }
+#endif
+        GGML_ASSERT(!cells);
 
         // For K=1, write directly to the single output slot to avoid an extra memcpy at the end.
         // For K>1, work in scratch and copy out per-token when the slot is in range.
@@ -11525,7 +11571,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 template <typename T>
 static void ggml_compute_forward_gated_delta_net_t(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        float * cells = nullptr) {
 
     ggml_tensor * V = dst->src[2];
     int64_t nr = V->ne[1] * V->ne[3];
@@ -11559,9 +11606,13 @@ static void ggml_compute_forward_gated_delta_net_t(
         const int64_t ir0 = dr * current_chunk;
         const int64_t ir1 = MIN(ir0 + dr, nr);
 
-        ggml_compute_forward_gated_delta_net_one_chunk<T>(params, dst, ir0, ir1);
+        ggml_compute_forward_gated_delta_net_one_chunk<T>(params, dst, ir0, ir1, cells);
         current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
+}
+
+void sse2gdn_compute_into(const ggml_compute_params * params, ggml_tensor * dst, float * cells) {
+    ggml_compute_forward_gated_delta_net_t<float>(params, dst, cells);
 }
 
 void ggml_compute_forward_gated_delta_net(

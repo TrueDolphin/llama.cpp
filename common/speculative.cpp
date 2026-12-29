@@ -11,6 +11,7 @@
 #include "sampling.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -2117,6 +2118,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        pay.saved = 50; pay.wait = 4; pay.skipped = 0; pay.open = false; // the last answer says little about this one
+
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
 
@@ -2284,7 +2287,65 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // does guessing pay? all times in ms, measured from the end of draft() to accept()
+    struct pay_state {
+        bool  on    = getenv("LLAMA_SPEC_PAY") && atoi(getenv("LLAMA_SPEC_PAY")) != 0;
+        bool  log   = getenv("LLAMA_SPEC_LOG") != nullptr;
+        bool  open  = false;  // draft() ran for the round that is now being checked
+        bool  tried = false;  // it asked the draft layer
+        int   given = 0;      // guesses handed over
+        int   skipped = 0;    // tokens since the last try
+        int   wait    = 4;    // while trying costs more than it saves: tokens between tries, doubled up to 16 by every try that loses
+        llama_pos pos = -1;   // where the round started
+        int   n_one = 0, n_round = 0;
+        float t_one = 0, t_round = 0, t_guess = 0; // plain pass, pass that checks n_max guesses, time spent guessing this round
+        float saved = 50;     // running average of the time a try saves, starts with some credit
+        int64_t t_end = 0;
+
+        // tokens a round must give to be worth its checking time; the measured ratio counts for more as samples come in
+        float needed() const {
+            const int n = std::max(0, std::min(n_one, n_round) - 1);
+            return n > 0 ? std::min(3.5f, (4 * 2.3f + n * t_round / t_one) / (4 + n)) : 2.3f;
+        }
+
+        void done(int n_accepted, int n_max) {
+            if (!on || !open) { return; }
+            open = false;
+            const float ms = (ggml_time_us() - t_end) / 1000.0f;
+            // average of about the last 10; the first pass of a kind also sets things up, so it doesn't count
+            const auto avg = [ms](float & v, int & n) { if (n++ > 0) { v += (ms - v) / std::min(n - 1, 10); } };
+            if (given == 0)     { avg(t_one,   n_one); }
+            if (given == n_max) { avg(t_round, n_round); }
+            if (tried && t_one > 0) {
+                const float gain = (given > 0 ? (1 + n_accepted) * t_one - ms : 0.0f) - t_guess;
+                saved = 0.95f * saved + 0.05f * gain;
+                wait  = saved >= 0 || gain > 0 ? 4 : std::min(2 * wait, 16);
+            }
+            if (log) { fprintf(stderr, "pay: given %d right %d in %.0f ms, plain %.0f ms, round %.0f ms, saved %.0f ms\n", given, n_accepted, ms, t_one, t_round, saved); }
+        }
+    } pay;
+
     void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!pay.on || n_seq != 1 || !dparams[0].drafting) {
+            draft_all(dparams);
+            return;
+        }
+        // llama-server calls accept() only for rounds with guesses: a plain pass has ended when the next token asks for guesses
+        if (pay.open && pay.given == 0 && dparams[0].pos0 == pay.pos + 1) { pay.done(0, params.n_max); }
+        const int64_t t0 = ggml_time_us();
+        pay.pos   = dparams[0].pos0;
+        pay.tried = pay.saved >= 0 || ++pay.skipped >= pay.wait;
+        if (pay.tried) {
+            pay.skipped = 0;
+            draft_all(dparams);
+        }
+        pay.t_end   = ggml_time_us();
+        pay.t_guess = (pay.t_end - t0) / 1000.0f;
+        pay.given   = (int) dparams[0].result->size();
+        pay.open    = true;
+    }
+
+    void draft_all(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -2328,6 +2389,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         int i = 0;
+
+        float all_right = 1.0f, expected = 1.0f;
 
         while (n_drafting > 0) {
             // each step decodes under a different head, i.e. a different decoder layer, and
@@ -2377,6 +2440,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+
+                if (pay.on && n_seq == 1) {
+                    all_right *= cur_p->data[0].p;
+                    expected  += all_right;
+                    // give up as soon as even certain further guesses would not make the round pay
+                    if (expected + all_right * (params.n_max - i - 1) < pay.needed()) {
+                        dparams[seq_id].result->clear();
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                }
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
@@ -2451,6 +2526,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        pay.done(n_accepted, params.n_max);
+
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }

@@ -17,6 +17,7 @@
 #include <vector>
 #include <map>
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
@@ -430,7 +431,17 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t n = needs_rs_seq ? draft.n_max : 0u;
+        const char * rs = getenv("LLAMA_SPEC_RS");
+        if (!rs || rs[0] != '0') {
+            for (auto t : types) {
+                if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE)  n = std::max(n, (uint32_t) ngram_simple.size_m);
+                if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K)   n = std::max(n, (uint32_t) ngram_map_k.size_m);
+                if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V) n = std::max(n, (uint32_t) ngram_map_k4v.size_m);
+                if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD)     n = std::max(n, (uint32_t) ngram_mod.n_max);
+            }
+        }
+        return n;
     }
 };
 

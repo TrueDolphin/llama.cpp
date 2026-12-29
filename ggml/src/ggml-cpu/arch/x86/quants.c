@@ -502,8 +502,13 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 }
 
 // placeholder implementation for Apple targets
+#include "sse2-k.h"
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+#if defined(__SSE2__) && !defined(__AVX__)
+    sse2_quantize_row_q8_K(x, y, k);
+#else
     quantize_row_q8_K_ref(x, y, k);
+#endif
 }
 
 //===================================== Dot products =================================
@@ -2338,7 +2343,11 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     UNUSED(kmask2);
     UNUSED(kmask3);
     UNUSED(utmp);
+#if defined(__SSE2__)
+    sse2_dot_q4_K_q8_K(n, s, vx, vy);
+#else
     ggml_vec_dot_q4_K_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
 #endif
 }
 
@@ -2548,7 +2557,11 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     UNUSED(kmask2);
     UNUSED(kmask3);
     UNUSED(utmp);
+#if defined(__SSE2__)
+    sse2_dot_q5_K_q8_K(n, s, vx, vy);
+#else
     ggml_vec_dot_q5_K_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
 #endif
 }
 
@@ -2745,7 +2758,11 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     UNUSED(x);
     UNUSED(y);
     UNUSED(nb);
+#if defined(__SSE2__)
+    sse2_dot_q6_K_q8_K(n, s, vx, vy);
+#else
     ggml_vec_dot_q6_K_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
 #endif
 }
 

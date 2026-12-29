@@ -13,6 +13,24 @@
 #include <map>
 #include <stdexcept>
 
+const ggml_split_dnet * llama_split_dnet() {
+    static const ggml_split_dnet * api = [] {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        return dev ? (const ggml_split_dnet *) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_split_dnet") : nullptr;
+    }();
+    return api;
+}
+
+// calls one of its functions for every layer's state
+static void split_dnet_each(void (*ggml_split_dnet::* fun)(const ggml_tensor *), const std::vector<ggml_tensor *> & s_l) {
+    const ggml_split_dnet * api = llama_split_dnet();
+    for (const ggml_tensor * s : s_l) {
+        if (api && s) {
+            (api->*fun)(s);
+        }
+    }
+}
+
 //
 // llama_memory_recurrent
 //
@@ -176,6 +194,10 @@ llama_memory_recurrent::llama_memory_recurrent(
     }
 }
 
+llama_memory_recurrent::~llama_memory_recurrent() {
+    split_dnet_each(&ggml_split_dnet::release, s_l);
+}
+
 void llama_memory_recurrent::clear(bool data) {
     for (int32_t i = 0; i < (int32_t) size; ++i) {
         cells[i].pos = -1;
@@ -194,6 +216,7 @@ void llama_memory_recurrent::clear(bool data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
+        split_dnet_each(&ggml_split_dnet::changed, s_l);
     }
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
@@ -846,6 +869,8 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
 
+    split_dnet_each(&ggml_split_dnet::fetch, s_l);
+
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
     uint32_t cell_count = 0;
@@ -926,6 +951,8 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     GGML_UNUSED(flags);
+
+    split_dnet_each(&ggml_split_dnet::changed, s_l);
 
     uint32_t cell_count;
     io.read(&cell_count, sizeof(cell_count));

@@ -1,5 +1,7 @@
 #include "models.h"
+#include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
+#include <cstdlib>
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -430,6 +432,29 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
 
+    // the rest of the layer in one op when other machines help with it
+    const ggml_split_dnet * split = llama_split_dnet();
+    if (split && n_seqs == 1 && mctx_cur->get_n_rs() == 1 && head_k_dim == head_v_dim && num_k_heads == num_v_heads && loras->empty()) {
+        const bool replay = cparams.rs_replay;
+        const ggml_split_dnet_layer layer = {
+            model.layers[il].wqkv_z ? model.layers[il].wqkv_z : model.layers[il].wqkv, model.layers[il].wqkv_z ? nullptr : model.layers[il].wqkv_gate, model.layers[il].ssm_conv1d, model.layers[il].ssm_norm, model.layers[il].ssm_out,
+            model.layers[il].ssm_alpha, model.layers[il].ssm_beta, model.layers[il].ssm_dt, model.layers[il].ssm_a,
+            mctx_cur->get_r_l(il), mctx_cur->get_s_l(il),
+            replay ? mctx_cur->get_spk_l(il) : nullptr, replay ? mctx_cur->get_spv_l(il) : nullptr, replay ? mctx_cur->get_spgb_l(il) : nullptr,
+            num_v_heads, hparams.f_norm_rms_eps,
+        };
+        if (ggml_tensor * out = split->build(ctx0, &layer, cur, gate, beta, replay ? inp->rep_n : nullptr, mctx_cur->get_rs_z() >= 0)) {
+            // the inputs this op doesn't need still get memory, they are filled in for every graph
+            ggml_build_forward_expand(gf, inp->s_copy);
+            if (replay) {
+                ggml_build_forward_expand(gf, inp->rep_n);
+                ggml_build_forward_expand(gf, inp->rep_cols);
+            }
+            cb(out, "linear_attn_out", il);
+            return out;
+        }
+    }
+
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
@@ -638,6 +663,20 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
 
+    static const bool kv_only = [] { const char * e = getenv("LLAMA_MTP_KV_ONLY"); return !e || e[0] != '0'; }();
+    if (kv_only && n_outputs == 0 && !cparams.training && !inp_attn->self_k_rot[il] && !inp_attn->self_v_rot[il] &&
+            !inp_attn->mctx->get_k_scale(il) && !inp_attn->mctx->get_v_scale(il)) {
+        // nothing is scored, so later tokens only need the keys and values of these ones
+        const auto * mctx_cur = inp_attn->mctx;
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
+        // the unused inputs still get memory, they are filled in for every graph
+        ggml_build_forward_expand(gf, inp_out_ids);
+        if (inp_attn->self_attn_mask.raw)  { ggml_build_forward_expand(gf, inp_attn->self_attn_mask.raw); }
+        if (inp_attn->self_attn_mask.rows) { ggml_build_forward_expand(gf, inp_attn->self_attn_mask.rows); }
+        return;
+    }
+
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
@@ -693,8 +732,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         const int64_t n_outputs     = cur->ne[1];
         const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
 
-        ggml_tensor * logits = ggml_fill(ctx0,
-                ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
+        ggml_tensor * logits = ggml_reshape_3d(ctx0, ggml_fill(ctx0,
+                ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_vocab_full * n_outputs), -INFINITY), 1, n_vocab_full, n_outputs);
         cur = ggml_set_rows(ctx0, logits,
                 ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
                 ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));

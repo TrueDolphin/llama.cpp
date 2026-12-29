@@ -1931,6 +1931,10 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+#if defined(__SSE2__) && !defined(__AVX__) && defined(__linux__)
+bool sse2dnet_compute(const struct ggml_compute_params * params, struct ggml_tensor * dst); // a whole delta-net layer shared with helpers
+#endif
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
@@ -2321,6 +2325,9 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             break;
         case GGML_OP_CUSTOM:
             {
+#if defined(__SSE2__) && !defined(__AVX__) && defined(__linux__)
+                if (sse2dnet_compute(params, tensor)) { break; }
+#endif
                 ggml_compute_forward_custom(params, tensor);
             }
             break;
@@ -3260,6 +3267,11 @@ struct ggml_cplan ggml_graph_plan(
 
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
+#if defined(__SSE2__) && !defined(__AVX__) && defined(__linux__)
+bool sse2ffn_ready(const struct ggml_tensor * up, const struct ggml_tensor * gate, const struct ggml_tensor * down, const struct ggml_tensor * x);
+void sse2ffn_compute(const struct ggml_compute_params * params, const struct ggml_tensor * up, const struct ggml_tensor * gate, const struct ggml_tensor * down, const struct ggml_tensor * x, struct ggml_tensor * dst);
+#endif
+
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
 static int ggml_cpu_try_fuse_ops(
@@ -3273,6 +3285,53 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node->op == GGML_OP_GATED_DELTA_NET && sse2gdn_can_store(node)) {
+        // the copy that carries the new state into its memory cells directly follows, with only views between
+        int i = node_n + 1, view = -1;
+        while (i < cgraph->n_nodes && ggml_op_is_empty(cgraph->nodes[i]->op)) { i++; }
+        struct ggml_tensor * cpy = i < cgraph->n_nodes ? cgraph->nodes[i] : NULL;
+        if (cpy && cpy->op == GGML_OP_CPY && (cpy->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            const struct ggml_tensor * st = cpy->src[0];
+            const struct ggml_tensor * v  = node->src[2];
+            const struct ggml_tensor * s  = node->src[5];
+            const size_t outputs = (size_t) ggml_nelements(v) * sizeof(float);
+            const size_t bytes   = (size_t) (v->ne[0] * v->ne[0] * v->ne[1] * v->ne[3]) * sizeof(float);
+            for (int j = node_n + 1; j < i; j++) { if (cgraph->nodes[j] == st) { view = j; } }
+            const char * to = (const char *) cpy->data, * from = (const char *) s->data;
+            if (view >= 0 && ggml_node_get_use_count(cgraph, view) == 1 && !(st->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                (const char *) st->data == (const char *) node->data + outputs && ggml_nbytes(st) == bytes && ggml_nbytes(cpy) == bytes &&
+                ggml_is_contiguous(st) && ggml_is_contiguous(cpy) && cpy->type == GGML_TYPE_F32 && st->type == GGML_TYPE_F32 &&
+                (to == from || to + bytes <= from || from + ggml_nbytes(s) <= to)) {
+                sse2gdn_compute_into(params, node, (float *) cpy->data);
+                return i - node_n;
+            }
+        }
+    }
+
+#if defined(__SSE2__) && !defined(__AVX__) && defined(__linux__)
+    if (node->op == GGML_OP_MUL_MAT) {
+        // a whole feed-forward block (up and gate in either order, swiglu, down) is shared with the helpers in one go
+        int at[4] = { node_n, -1, -1, -1 }, found = 1;
+        for (int i = node_n + 1; i < cgraph->n_nodes && found < 4; i++) {
+            if (!ggml_op_is_empty(cgraph->nodes[i]->op)) { at[found++] = i; }
+        }
+        if (found == 4) {
+            const struct ggml_tensor * b = cgraph->nodes[at[1]], * glu = cgraph->nodes[at[2]];
+            struct ggml_tensor * out = cgraph->nodes[at[3]];
+            if (b->op == GGML_OP_MUL_MAT && b->src[1] == node->src[1] && glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                ((glu->src[0] == node && glu->src[1] == b) || (glu->src[0] == b && glu->src[1] == node)) &&
+                out->op == GGML_OP_MUL_MAT && out->src[1] == glu && (out->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                ggml_node_has_n_uses(cgraph, at[0], 1) && ggml_node_has_n_uses(cgraph, at[1], 1) && ggml_node_has_n_uses(cgraph, at[2], 1)) {
+                const struct ggml_tensor * gate = glu->src[0]->src[0], * up = glu->src[1]->src[0];
+                if (sse2ffn_ready(up, gate, out->src[0], node->src[1])) {
+                    sse2ffn_compute(params, up, gate, out->src[0], node->src[1], out);
+                    return at[3] - node_n;
+                }
+            }
+        }
+    }
+#endif
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
