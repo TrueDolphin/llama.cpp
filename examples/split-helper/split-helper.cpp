@@ -6,6 +6,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "repack.h"
+#include "sse2-attn.h"
 #include "sse2-dnet.h"
 
 #include <netinet/in.h>
@@ -96,7 +97,8 @@ static bool dnet_set(int fd, const split_msg & m, const std::vector<held> & mats
     return true;
 }
 
-static void dnet_run(sse2dnet::job & j) {
+template <typename Job>
+static void rounds(Job & j) {
     j.prepare();
     #pragma omp parallel num_threads(2)
     {
@@ -106,6 +108,35 @@ static void dnet_run(sse2dnet::job & j) {
         #pragma omp barrier
         j.round3();
     }
+}
+
+// this helper's heads of an attention layer, with the keys and values they read
+struct attn {
+    sse2attn::layer l;
+    split_attn s;
+    std::vector<float> norms;
+};
+
+static bool attn_set(int fd, const split_msg & m, const std::vector<held> & mats, std::vector<std::unique_ptr<attn>> & layers) {
+    std::unique_ptr<attn> a(new attn);
+    split_attn & s = a->s;
+    if (m.id > layers.size() || !split_recv(fd, &s, sizeof(s))) return false;
+    if (std::max({ s.q, s.k, s.v, s.out }) >= mats.size() || s.kv_all < 1 || s.all < 1 || s.all > 4096 || s.all % s.kv_all || s.dim < 64 || s.dim % 64 || s.dim > QK_K || QK_K % s.dim ||
+        s.heads < 1 || s.first < 0 || s.heads > s.all - s.first || s.heads * s.dim % QK_K || s.cells < 1 || s.cells > 1 << 24 || s.ret0 < 0 || s.ret0 > s.ret1 || s.ret1 > s.kv_all ||
+        s.rope[1] < 8 || s.rope[1] > s.dim || s.rope[1] % 8) return false;
+    const ggml_tensor * q = mats[s.q].t, * k = mats[s.k].t, * v = mats[s.v].t, * out = mats[s.out].t;
+    if (q->ne[1] != 2 * s.heads * s.dim || k->ne[1] != s.kv_all * s.dim || v->ne[1] != k->ne[1] || k->ne[0] != q->ne[0] || v->ne[0] != q->ne[0] || out->ne[0] != s.heads * s.dim || out->ne[1] % sse2ffn::PIECE) return false;
+    a->norms.resize((size_t) (2 * s.dim));
+    if (!split_recv(fd, a->norms.data(), a->norms.size() * sizeof(float))) return false;
+    a->l.q_first = s.first; a->l.all = s.all; a->l.kv_all = s.kv_all; a->l.dim = s.dim; a->l.cells = s.cells;
+    a->l.eps = s.eps; a->l.scale = s.scale; a->l.q_norm = a->norms.data(); a->l.k_norm = a->norms.data() + s.dim;
+    memcpy(a->l.rope, s.rope, sizeof(s.rope));
+    const int64_t kv0 = s.first / a->l.ratio(), kv1 = (s.first + s.heads - 1) / a->l.ratio() + 1;
+    if (s.ret0 < s.ret1 && (s.ret0 < kv0 || s.ret1 > kv1)) return false;
+    for (int64_t kv = kv0; kv < kv1; kv++) if (!a->l.make_room(kv)) return false;
+    if (m.id == layers.size()) layers.emplace_back();
+    layers[m.id] = std::move(a);
+    return true;
 }
 
 // the k highest of count scores, kept in a min-heap whose front is the smallest of them
@@ -165,6 +196,11 @@ static void serve(int fd) {
     std::vector<dnet> nets;
     sse2dnet::job heads;
     std::vector<float> gb, layers; // gates then betas; ms per delta-net layer, single tokens
+    std::vector<std::unique_ptr<attn>> looks;
+    sse2attn::job look;
+    sse2attn::plan plan;
+    sse2attn::turns turns;
+    std::vector<float> attentions; // ms per attention layer, single tokens
     std::vector<float> times; // ms per shared layer matrix (not the output one)
     std::vector<float> blocks; // ms per feed-forward block, single tokens
     long long n = 0;
@@ -173,18 +209,19 @@ static void serve(int fd) {
     size_t have = 0, sent = 0; // bytes of the request read so far; floats of the reply sent early
     bool lost = false;
     // for a single token: sends the first half of the sums once they are there, called by whichever thread finishes them
-    const auto early = [&](int64_t total, int64_t rows, int64_t t0) -> std::function<void()> {
+    // more: numbers that follow the sums
+    const auto early = [&](int64_t total, int64_t rows, int64_t t0, int64_t more = 0) -> std::function<void()> {
         sent = 0;
         if (!early_on || total != 1) return nullptr;
-        return [&, rows, t0] {
-            const split_head h = { (uint32_t) rows, (float) ((ggml_time_us() - t0) / 1e3) };
+        return [&, rows, t0, more] {
+            const split_head h = { (uint32_t) (rows + more), (float) ((ggml_time_us() - t0) / 1e3) };
             sent = (size_t) rows / 2;
             if (!split_send2(fd, &h, sizeof(h), out.data(), sent * sizeof(float))) lost = true;
         };
     };
-    // the sums of k tokens of a request for total, less what is on its way already
-    const auto answer_rest = [&](int64_t total, int64_t k, int64_t rows, int64_t from, double ms1) {
-        const split_head h = { (uint32_t) (total * rows), (float) (ms1 * (double) total / (double) k) };
+    // the sums of k tokens of a request for total, less what is on its way already; all: numbers in the whole reply if not total * rows
+    const auto answer_rest = [&](int64_t total, int64_t k, int64_t rows, int64_t from, double ms1, int64_t all = -1) {
+        const split_head h = { (uint32_t) (all < 0 ? total * rows : all), (float) (ms1 * (double) total / (double) k) };
         return !lost && split_send2(fd, &h, from || sent ? 0 : sizeof(h), out.data() + sent, (out.size() - sent) * sizeof(float), (char *) act.data(), &have, act.size());
     };
     const auto next = [&] {
@@ -204,7 +241,7 @@ static void serve(int fd) {
             if (!split_send(fd, &h, sizeof(h))) break;
             continue;
         }
-        if (m.kind == SPLIT_FFN || m.kind == SPLIT_RUN || m.kind == SPLIT_DNET) urgent(m.n <= 8 ? FIRST : USUAL);
+        if (m.kind == SPLIT_FFN || m.kind == SPLIT_RUN || m.kind == SPLIT_DNET || m.kind == SPLIT_ATTN) urgent(m.n <= 8 ? FIRST : USUAL);
         if (m.kind == SPLIT_DNET_SET) {
             if (!dnet_set(fd, m, mats, nets)) { fprintf(stderr, "helper: delta-net layer %u refused\n", m.id); break; }
             continue;
@@ -250,11 +287,73 @@ static void serve(int fd) {
                 heads.beta = heads.gate + total * H;
                 heads.sum  = out.data();
                 heads.half = early(total, rows, t0);
-                dnet_run(heads);
+                rounds(heads);
                 const double ms1 = (ggml_time_us() - t0) / 1e3;
                 ok = answer_rest(total, k, rows, from, ms1);
                 ms += ms1;
                 if (total == 1) layers.push_back((float) ms1);
+            }
+            if (!ok) break;
+            n++;
+            continue;
+        }
+        if (m.kind == SPLIT_ATTN_SET) {
+            if (!attn_set(fd, m, mats, looks)) { fprintf(stderr, "helper: attention layer %u refused\n", m.id); break; }
+            continue;
+        }
+        if (m.kind == SPLIT_ATTN_PUT) {
+            if (m.id >= looks.size() || !looks[m.id]) break;
+            sse2attn::layer & l = looks[m.id]->l;
+            const int64_t kv0 = m.first, kvs = m.count, d = l.dim;
+            if (m.n < 1 || (int64_t) m.n > l.cells || kv0 + kvs > l.kv_all) break;
+            bool ok = true;
+            for (int64_t kv = kv0; kv < kv0 + kvs; kv++) ok = ok && l.past[(size_t) kv];
+            std::vector<int32_t> cells(m.n);
+            std::vector<ggml_fp16_t> h((size_t) (m.n * kvs * 2 * d));
+            if (!ok || !split_recv(fd, cells.data(), cells.size() * sizeof(int32_t)) || !split_recv(fd, h.data(), h.size() * sizeof(ggml_fp16_t))) break;
+            for (int32_t c : cells) ok = ok && c >= 0 && c < l.cells;
+            if (!ok) break;
+            #pragma omp parallel for num_threads(2)
+            for (int64_t i = 0; i < (int64_t) m.n; i++) for (int64_t kv = 0; kv < kvs; kv++) ggml_cpu_fp16_to_fp32(h.data() + (i * kvs + kv) * 2 * d, l.at(kv0 + kv, cells[(size_t) i]), 2 * d);
+            continue;
+        }
+        if (m.kind == SPLIT_ATTN) {
+            if (m.id >= looks.size() || !looks[m.id] || m.n < 1 || m.n > 65536 || m.count > 1 << 26) break;
+            attn & a = *looks[m.id];
+            const int64_t total = m.n, d = a.l.dim, ret = a.s.ret1 - a.s.ret0, group = split_group(total);
+            plan.raw.resize(m.count);
+            if (!split_recv(fd, plan.raw.data(), plan.raw.size() * sizeof(int32_t), spin_ms) || !plan.read(total, a.l.cells)) break;
+            a.l.q = mats[a.s.q].t; a.l.k = mats[a.s.k].t; a.l.v = mats[a.s.v].t;
+            look.l = &a.l; look.out = mats[a.s.out].t; look.p = &plan; look.table = turns.get(a.l, plan.pos, total);
+            look.first = a.s.first; look.heads = a.s.heads;
+            look.keys_of_heads();
+            const size_t vec = (size_t) (a.l.q->ne[0] / QK_K) * sizeof(block_q8_K);
+            const int64_t rows = look.out->ne[1], count = plan.m * rows + total * ret * d;
+            act.resize((size_t) split_vectors(total) * vec);
+            have = 0;
+            bool ok = true;
+            for (int64_t from = 0; ok && from < total; from += group) { // each group is answered before the next one is computed
+                const int64_t k = std::min(group, total - from), wanted = plan.first_wanted(from + k) - plan.first_wanted(from);
+                const size_t want = (size_t) split_vectors(from + k) * vec;
+                if (have < want) {
+                    if (!split_recv(fd, act.data() + have, want - have, spin_ms)) { ok = false; break; }
+                    have = want;
+                }
+                const int64_t t0 = ggml_time_us();
+                out.resize((size_t) (wanted * rows + k * ret * d));
+                ggml_fp16_t * back = (ggml_fp16_t *) (out.data() + wanted * rows);
+                look.t0 = from; look.n = k;
+                look.act = (const char *) act.data() + (size_t) from * vec;
+                look.sum = out.data();
+                look.save = [&a, back, from, ret, d](int64_t kv, int64_t t, const ggml_fp16_t * h) {
+                    if (kv >= a.s.ret0 && kv < a.s.ret1) memcpy(back + ((t - from) * ret + kv - a.s.ret0) * 2 * d, h, (size_t) (2 * d) * sizeof(*h));
+                };
+                look.half = early(wanted ? total : 0, rows, t0, ret * d);
+                rounds(look);
+                const double ms1 = (ggml_time_us() - t0) / 1e3;
+                ok = answer_rest(total, k, rows, from, ms1, count);
+                ms += ms1;
+                if (total == 1) attentions.push_back((float) ms1);
             }
             if (!ok) break;
             n++;
@@ -344,6 +443,7 @@ static void serve(int fd) {
     spread("layer matrices", times);
     spread("feed-forward blocks", blocks);
     spread("delta-net layers", layers);
+    spread("attention layers", attentions);
     for (auto & h : mats) {
         ggml_backend_buffer_free(h.buf);
         ggml_free(h.ctx);

@@ -6653,6 +6653,36 @@ void ggml_compute_forward_rope(
     }
 }
 
+#if defined(__SSE2__) && !defined(__AVX__)
+// cosines, then sines of one token's rotation (op_params[1] of a head's dim numbers), as the step above uses them; pos holds one position kind every `stride` numbers
+extern "C" void sse2attn_rope_table(const int32_t * op_params, int64_t dim, const int32_t * pos, int64_t stride, float * table);
+void sse2attn_rope_table(const int32_t * op_params, int64_t dim, const int32_t * pos, int64_t stride, float * table) {
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow, corr_dims[2];
+    int sections[4];
+    memcpy(&freq_base,   op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  op_params +  7, sizeof(float));
+    memcpy(&attn_factor, op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   op_params + 10, sizeof(float));
+    memcpy(sections,     op_params + 11, sizeof(sections));
+    const int n_dims = op_params[1], mode = op_params[2];
+    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    ggml_rope_yarn_corr_dims(n_dims, op_params[4], freq_base, beta_fast, beta_slow, op_params[3] == 0, corr_dims);
+    std::vector<float> pairs(dim);
+    if (mode & GGML_ROPE_TYPE_MROPE) {
+        ggml_mrope_cache_init(pos[0], pos[stride], pos[2*stride], pos[3*stride], sections, mode == GGML_ROPE_TYPE_IMROPE, false,
+            freq_scale, nullptr, corr_dims, dim, ext_factor, attn_factor, pairs.data(), 1.0f, theta_scale);
+    } else {
+        ggml_rope_cache_init(pos[0], freq_scale, nullptr, corr_dims, dim, ext_factor, attn_factor, pairs.data(), 1.0f, theta_scale);
+    }
+    for (int i = 0; i < n_dims/2; i++) {
+        table[i]            = pairs[2*i];
+        table[n_dims/2 + i] = pairs[2*i + 1];
+    }
+}
+#endif
+
 // ggml_compute_forward_rope_back
 
 void ggml_compute_forward_rope_back(

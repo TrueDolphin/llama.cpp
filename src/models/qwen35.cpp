@@ -355,6 +355,32 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     // Attention computation
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
+    // the whole layer in one op when other machines help with it
+    if (const ggml_split_dnet * split = llama_split_dnet()) {
+        const auto & layer    = model.layers[il];
+        const auto * mctx_cur = inp->mctx;
+        ggml_tensor * keys   = mctx_cur->get_k(ctx0, il)->view_src;
+        ggml_tensor * values = mctx_cur->get_v(ctx0, il)->view_src;
+        ggml_tensor * mask   = inp->self_attn_mask.raw;
+        const bool plain = cparams.causal_attn && cparams.flash_attn && !cparams.training && loras->empty() && mask && !inp->self_attn_mask.rows &&
+            !inp->self_k_rot[il] && !inp->self_v_rot[il] && !mctx_cur->get_k_scale(il) && !mctx_cur->get_v_scale(il) &&
+            layer.wq && layer.wk && layer.wv && !layer.wqkv && !layer.wq_b && !layer.wk_b && !layer.wv_b;
+        const ggml_split_attn_layer parts = {
+            layer.wq, layer.wk, layer.wv, layer.attn_q_norm, layer.attn_k_norm, layer.wo, Kcur, keys, values, n_head, n_head_kv, hparams.f_norm_rms_eps, kq_scale,
+        };
+        if (!plain) {
+            split->attn_changed(keys);
+        } else if (ggml_tensor * out = split->attn_build(ctx0, &parts, cur, inp_pos, inp->get_k_idxs(), mask, inp_out_ids)) {
+            // the input this op doesn't need still gets memory, it is filled in for every graph
+            ggml_build_forward_expand(gf, inp->get_v_idxs());
+            if (inp_out_ids) {
+                out = ggml_get_rows(ctx0, out, inp_out_ids);
+            }
+            cb(out, "attn_output", il);
+            return out;
+        }
+    }
+
     cur = build_attn(inp,
                 nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);

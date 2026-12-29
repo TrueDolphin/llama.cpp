@@ -9,9 +9,10 @@
 #include <cstdint>
 #include <cstdlib>
 
-static const uint32_t SPLIT_MAGIC = 0x37545053; // "SPT7"
+static const uint32_t SPLIT_MAGIC = 0x38545053; // "SPT8"
 
-enum { SPLIT_LOAD = 1, SPLIT_SYNC = 2, SPLIT_RUN = 3, SPLIT_FFN = 4, SPLIT_DNET_SET = 5, SPLIT_DNET = 6, SPLIT_DNET_GET = 7, SPLIT_DNET_PUT = 8 };
+enum { SPLIT_LOAD = 1, SPLIT_SYNC = 2, SPLIT_RUN = 3, SPLIT_FFN = 4, SPLIT_DNET_SET = 5, SPLIT_DNET = 6, SPLIT_DNET_GET = 7, SPLIT_DNET_PUT = 8,
+       SPLIT_ATTN_SET = 9, SPLIT_ATTN = 10, SPLIT_ATTN_PUT = 11 };
 
 // every message from main starts with this; LOAD is followed by the raw rows, RUN by the quantised activations
 struct split_msg {
@@ -21,6 +22,16 @@ struct split_msg {
 };
 // DNET_SET: delta-net layer id with matrices first (q, k, v), first2 (z, or first again) and count (out), n heads of top numbers, also taps, unused tokens that can be undone; then eps, norm, convolution
 // DNET: input n for layer id, first pending tokens to keep, top = 1 may be undone + 2 start empty; then gates, betas, activations. GET and PUT: its whole state
+// ATTN_SET: attention layer id, followed by split_attn and the weights of the q and k norms
+// ATTN: input n for layer id, count numbers of its plan (sse2-attn.h), then activations; the reply has the sums, then the keys and values asked for, group by group
+// ATTN_PUT: n cells for layer id: their numbers, then keys and values of key heads first to first+count in 16 bits
+struct split_attn {
+    uint32_t q, k, v, out;                      // matrices
+    int32_t first, heads, all, kv_all, dim, cells; // this helper's heads of all, key heads, numbers per head, room for tokens
+    int32_t ret0, ret1;                         // key heads [ret0, ret1) go back to the main machine
+    int32_t rope[16];
+    float eps, scale;
+};
 struct split_head { uint32_t n; float ms; };       // starts each reply: entries that follow (SYNC: matrices held)
 struct split_hit  { uint32_t row; float score; };  // one entry of a top-only reply
 

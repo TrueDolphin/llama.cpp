@@ -306,15 +306,16 @@ static void dnet_compare(dnet & d) {
 } // namespace sse2net
 
 extern "C" const struct ggml_split_dnet * sse2dnet_api(void) {
-    static const ggml_split_dnet api = { sse2net::dnet_build, sse2net::dnet_fetch, sse2net::dnet_changed, sse2net::dnet_release };
+    static const ggml_split_dnet api = { sse2net::dnet_build, sse2net::dnet_fetch, sse2net::dnet_changed, sse2net::dnet_release, sse2net::attn_build, sse2net::attn_changed, sse2net::attn_release };
     return &api;
 }
 
-// all threads: one delta-net layer; false if the op is something else
+// all threads: one delta-net or attention layer; false if the op is something else
 extern "C" bool sse2dnet_compute(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     using namespace sse2net;
     ggml_custom_op_params op;
     memcpy(&op, dst->op_params, sizeof(op));
+    if (op.fun == attn_mark) return attn_compute(params, dst, *(attn *) op.userdata);
     if (op.fun != dnet_mark) return false;
     const use & u = *(const use *) op.userdata;
     dnet & d = *u.d;

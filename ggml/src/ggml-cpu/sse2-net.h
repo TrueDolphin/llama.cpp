@@ -2,7 +2,7 @@
 // Batches of tokens are shared too: GGML_SPLIT_BATCH = most tokens, GGML_SPLIT_OWN_BATCH and GGML_SPLIT_LAG_BATCH set their division.
 // Off unless GGML_SPLIT="host:port,...". GGML_SPLIT_MIN = smallest matrix shared (weights), GGML_SPLIT_OWN = share kept here,
 // GGML_SPLIT_FFN=0 shares the feed-forward matrices one by one instead of as a block, GGML_SPLIT_OWN_FFN = share of a block kept here.
-// Whole delta-net layers are shared too, see sse2-net-dnet.h.
+// Whole delta-net and attention layers are shared too, see sse2-net-dnet.h and sse2-net-attn.h.
 // GGML_SPLIT_TOP = output scores returned per helper (0 = all), GGML_SPLIT_VERIFY=1 recomputes and compares, GGML_SPLIT_LOG=1.
 #pragma once
 #if defined(SSE2_REPACK) && defined(__linux__)
@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -48,6 +49,8 @@ static struct {
     std::vector<peer> peers;
     size_t helpers = 0; // as at load; stays the same when one is lost, so blocks are always cut the same way
     std::unordered_map<const void *, matrix> map;
+    std::unordered_map<const void *, matrix> extra; // only for whole attention layers: all of k and v, columns of the output matrix
+    uint32_t held = 0; // matrices sent to each helper
     const matrix * cur = nullptr;
     const void * act = nullptr;
     matrix * last = nullptr, * asked = nullptr, * pending = nullptr; // last sent, who asked ahead, replies still queued
@@ -107,7 +110,7 @@ static int dial(const std::string & host, const std::string & port) {
 }
 
 // matrices shared as part of a whole block, by the name llama.cpp gives them
-enum { PLAIN, ROWS, COLUMNS, HEADS }; // ROWS: up and gate. COLUMNS: down, and the output of a delta-net layer. HEADS: its q, k, v and z, in one or two matrices
+enum { PLAIN, ROWS, COLUMNS, HEADS, KEYS }; // ROWS: up and gate, q of an attention layer. KEYS: its k and v, held whole. COLUMNS: down, and the output of a delta-net layer. HEADS: its q, k, v and z, in one or two matrices
 
 // rows or columns (of each of its parts for HEADS) every helper gets of such a matrix; 0 = not such a matrix
 static int64_t block_share(const ggml_tensor * t, int & kind, int64_t & parts) {
@@ -118,7 +121,17 @@ static int64_t block_share(const ggml_tensor * t, int & kind, int64_t & parts) {
     parts = !strcmp(name, "attn_qkv_gate") ? 4 : !strcmp(name, "attn_qkv") ? 3 : 1;
     const bool net = parts > 1 || !strcmp(name, "attn_gate") || !strcmp(name, "ssm_out");
     kind = !strcmp(name, "ffn_up") || !strcmp(name, "ffn_gate") ? ROWS : !strcmp(name, "ffn_down") || !strcmp(name, "ssm_out") ? COLUMNS : net ? HEADS : PLAIN;
-    static const bool ffn = env("GGML_SPLIT_FFN", 1) != 0, dnet = env("GGML_SPLIT_GDN", 1) != 0;
+    static const bool ffn = env("GGML_SPLIT_FFN", 1) != 0, dnet = env("GGML_SPLIT_GDN", 1) != 0, attention = env("GGML_SPLIT_ATTN", 1) != 0;
+    if (!strcmp(name, "attn_q") || !strcmp(name, "attn_k") || !strcmp(name, "attn_v") || !strcmp(name, "attn_output")) {
+        if (!attention) return 0;
+        static const double own = env("GGML_SPLIT_OWN_ATTN", S.own_batch);
+        const bool q = !strcmp(name, "attn_q"), out = !strcmp(name, "attn_output");
+        const int64_t wide = q ? t->ne[1] / 2 : t->ne[0]; // q has two rows for every column of the output matrix
+        if (wide % QK_K || t->ne[1] % 64 || (q && t->ne[1] % 2)) return 0;
+        kind = q ? ROWS : out ? COLUMNS : KEYS;
+        const int64_t share = (int64_t) ((double) (wide / QK_K) * (1 - own) / (double) S.peers.size() + 0.5) * QK_K;
+        return q ? 2 * share : out ? share : t->ne[1];
+    }
     static const double own_ffn = env("GGML_SPLIT_OWN_FFN", S.own_batch), own_dnet = env("GGML_SPLIT_OWN_GDN", S.own_batch);
     const double own = net ? own_dnet : own_ffn;
     const int64_t wide = kind == COLUMNS ? t->ne[0] : kind == HEADS ? t->ne[1] / parts : t->ne[1], other = kind == COLUMNS ? t->ne[1] : t->ne[0];
@@ -155,24 +168,23 @@ static void open_peers() {
 }
 
 // at load: send each helper all rows of its own columns of a down matrix
-static void stage_columns(const ggml_tensor * t, const void * data, int64_t each) {
+static void stage_columns(const ggml_tensor * t, const void * data, int64_t each, std::unordered_map<const void *, matrix> & map) {
     const size_t row = ggml_row_size(t->type, t->ne[0]), part = ggml_row_size(t->type, each);
     std::vector<char> raw(part * (size_t) t->ne[1]);
     for (size_t i = 0; i < S.peers.size(); i++) {
         for (int64_t r = 0; r < t->ne[1]; r++) memcpy(raw.data() + (size_t) r * part, (const char *) data + (size_t) r * row + i * part, part);
         split_msg m = {};
-        m.magic = SPLIT_MAGIC; m.kind = SPLIT_LOAD; m.id = (uint32_t) S.map.size(); m.type = (uint32_t) t->type;
+        m.magic = SPLIT_MAGIC; m.kind = SPLIT_LOAD; m.id = S.held; m.type = (uint32_t) t->type;
         m.ncols = (uint64_t) each; m.rows = (uint64_t) t->ne[1];
         if (!split_send(S.peers[i].fd, &m, sizeof(m)) || !split_send(S.peers[i].fd, raw.data(), raw.size())) { drop("sending weights failed", S.peers[i].name); return; }
     }
-    const uint32_t id = (uint32_t) S.map.size();
-    S.map[t->data] = { t, id, { each, each }, false, nullptr, true };
+    map[t->data] = { t, S.held++, { each, each }, false, nullptr, true };
 }
 
 // at load: send each helper the rows of its own heads, from each part (q, k, v, z) of the matrix
 static void stage_heads(const ggml_tensor * t, const void * data, int64_t each, size_t parts) {
     const size_t row = ggml_row_size(t->type, t->ne[0]), part = (size_t) t->ne[1] / parts * row, piece = (size_t) each * row;
-    const uint32_t id = (uint32_t) S.map.size();
+    const uint32_t id = S.held;
     for (size_t i = 0; i < S.peers.size(); i++) {
         split_msg m = {};
         m.magic = SPLIT_MAGIC; m.kind = SPLIT_LOAD; m.id = id; m.type = (uint32_t) t->type;
@@ -181,7 +193,19 @@ static void stage_heads(const ggml_tensor * t, const void * data, int64_t each, 
         for (size_t p = 0; ok && p < parts; p++) ok = split_send(S.peers[i].fd, (const char *) data + p * part + i * piece, piece);
         if (!ok) { drop("sending weights failed", S.peers[i].name); return; }
     }
+    S.held++;
     S.map[t->data] = { t, id, { each, each }, false, nullptr, true };
+}
+
+// at load: send each helper all of a matrix
+static void stage_whole(const ggml_tensor * t, const void * data) {
+    for (auto & p : S.peers) {
+        split_msg m = {};
+        m.magic = SPLIT_MAGIC; m.kind = SPLIT_LOAD; m.id = S.held; m.type = (uint32_t) t->type;
+        m.ncols = (uint64_t) t->ne[0]; m.rows = (uint64_t) t->ne[1];
+        if (!split_send(p.fd, &m, sizeof(m)) || !split_send(p.fd, data, (size_t) t->ne[1] * ggml_row_size(t->type, t->ne[0]))) { drop("sending weights failed", p.name); return; }
+    }
+    S.extra[t->data] = { t, S.held++, { t->ne[1], t->ne[1] }, false, nullptr, true };
 }
 
 // at load: send each helper its raw rows of a large matrix
@@ -190,7 +214,12 @@ static void stage(const ggml_tensor * t, const void * data) {
     if (t->type != GGML_TYPE_Q4_K && t->type != GGML_TYPE_Q5_K && t->type != GGML_TYPE_Q6_K) return;
     if (!S.tried) open_peers();
     const double weights = (double) t->ne[0] * (double) t->ne[1];
-    if (S.peers.empty() || weights < S.min_weights) return;
+    if (S.peers.empty()) return;
+    int kind;
+    int64_t parts = 1;
+    const int64_t block = block_share(t, kind, parts);
+    if (kind == KEYS && block > 0) { stage_whole(t, data); return; }
+    if (weights < S.min_weights) return;
     // the smaller the matrix, the more of it stays here, to cover the helpers' network delay
     const int64_t n = (int64_t) S.peers.size();
     const auto divide = [&](double own, double lag) {
@@ -200,16 +229,14 @@ static void stage(const ggml_tensor * t, const void * data) {
     const bool output = t->ne[1] >= 100000;
     int64_t each[2] = { divide(S.own_share, S.lag), S.most > 1 ? divide(S.own_batch, S.lag_batch) : 0 };
     if (output || each[1] == 0) each[1] = each[0]; // the chips need one fixed division of the output matrix
-    int kind;
-    int64_t parts = 1;
-    const int64_t block = block_share(t, kind, parts);
     if (block > 0 && block * n < (kind == COLUMNS ? t->ne[0] : t->ne[1] / parts)) {
-        if (kind == COLUMNS) { stage_columns(t, data, block); return; }
+        const bool attention = kind == COLUMNS && strstr(t->name, "attn_output"); // its rows too: the draft layer shares it by itself
+        if (kind == COLUMNS) { stage_columns(t, data, block, attention ? S.extra : S.map); if (!attention || S.off) return; }
         if (kind == HEADS) { stage_heads(t, data, block, (size_t) parts); return; }
         each[0] = each[1] = block;
     }
     if (each[0] <= 0 || std::max(each[0], each[1]) * n > t->ne[1]) return;
-    const uint32_t id = (uint32_t) S.map.size();
+    const uint32_t id = S.held;
     const size_t row = ggml_row_size(t->type, t->ne[0]);
     for (int64_t i = 0; i < n; i++) {
         const int64_t from = held_from(each, i), held = held_to(each, i) - from;
@@ -221,6 +248,7 @@ static void stage(const ggml_tensor * t, const void * data) {
             return;
         }
     }
+    S.held++;
     S.map[t->data] = { t, id, { each[0], each[1] }, output, nullptr, false };
 }
 
@@ -229,11 +257,11 @@ static void sync() {
         split_msg m = {};
         m.magic = SPLIT_MAGIC; m.kind = SPLIT_SYNC;
         split_head h = {};
-        if (!split_send(p.fd, &m, sizeof(m)) || !split_recv(p.fd, &h, sizeof(h)) || h.n != S.map.size()) { drop("helper did not load", p.name); return; }
+        if (!split_send(p.fd, &m, sizeof(m)) || !split_recv(p.fd, &h, sizeof(h)) || h.n != S.held) { drop("helper did not load", p.name); return; }
     }
     for (auto & p : S.peers) timeout(p.fd, 5);
     S.synced = true;
-    fprintf(stderr, "split: %zu helpers hold %zu matrices\n", S.peers.size(), S.map.size());
+    fprintf(stderr, "split: %zu helpers hold %u matrices\n", S.peers.size(), S.held);
 }
 
 // read and throw away replies that were asked for ahead of time but not wanted
@@ -448,12 +476,12 @@ static bool block_ready(const ggml_tensor * up, const ggml_tensor * gate, const 
            x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[1] > 0 && x->ne[1] <= S.most && x->ne[2] * x->ne[3] == 1;
 }
 
-// all threads: the machines' sums, always added in the same order, so the result doesn't depend on who was faster
-static void add_parts(const ggml_compute_params * params, const std::vector<std::vector<float>> & part, ggml_tensor * dst, int64_t n, int64_t rows_out) {
+// all threads: the machines' sums, always added in the same order, so the result doesn't depend on who was faster; at: columns of dst they belong to, or null for the first n
+static void add_parts(const ggml_compute_params * params, const std::vector<std::vector<float>> & part, ggml_tensor * dst, int64_t n, int64_t rows_out, const int32_t * at = nullptr) {
     const int64_t ith = params->ith, nth = params->nth;
     const int64_t from = rows_out * ith / nth / 4 * 4, to = ith + 1 == nth ? rows_out : rows_out * (ith + 1) / nth / 4 * 4;
     for (int64_t v = 0; v < n; v++) {
-        float * out = (float *) ((char *) dst->data + (size_t) v * dst->nb[1]);
+        float * out = (float *) ((char *) dst->data + (size_t) (at ? at[v] : v) * dst->nb[1]);
         for (int64_t i = from; i < to; i += 4) {
             __m128 s = _mm_loadu_ps(part[0].data() + v * rows_out + i);
             for (size_t p = 1; p < part.size(); p++) s = _mm_add_ps(s, _mm_loadu_ps(part[p].data() + v * rows_out + i));
@@ -591,5 +619,6 @@ extern "C" void sse2ffn_compute(const struct ggml_compute_params * params, const
     add_parts(params, F.part, dst, n, rows_out);
     if (one) T.mark(5);
 }
+#include "sse2-net-attn.h"
 #include "sse2-net-dnet.h"
 #endif

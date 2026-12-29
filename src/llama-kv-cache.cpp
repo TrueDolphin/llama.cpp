@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-memory-recurrent.h" // llama_split_dnet
 
 #include <algorithm>
 #include <cassert>
@@ -421,6 +422,23 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+llama_kv_cache::~llama_kv_cache() {
+    const ggml_split_dnet * split = llama_split_dnet();
+    for (const auto & layer : layers) {
+        if (split && layer.k) {
+            split->attn_release(layer.k);
+        }
+    }
+}
+
+// tells the machines that share attention layers that their copies are out of date
+static void split_attn_changed(const ggml_tensor * k) {
+    const ggml_split_dnet * split = llama_split_dnet();
+    if (split && k) {
+        split->attn_changed(k);
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
@@ -430,6 +448,9 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
+        }
+        for (const auto & layer : layers) {
+            split_attn_changed(layer.k);
         }
     }
 }
@@ -2910,6 +2931,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
         auto * k = layer.k_stream[strm];
+        split_attn_changed(layer.k);
 
         // Read type of key
         int32_t k_type_i_ref;
@@ -3071,6 +3093,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
         auto * k = layer.k_stream[strm];
+        split_attn_changed(layer.k);
 
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 
