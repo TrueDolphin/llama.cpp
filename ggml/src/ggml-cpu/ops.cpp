@@ -8930,11 +8930,32 @@ static void ggml_compute_forward_top_k_f32(
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
-        for (int64_t j = 0; j < ne00; j++) {
+        // the best so far are in a heap with the smallest of them in front, most values are skipped 16 at a time
+        const cmp_top_k above{src_data};
+        for (int64_t j = 0; j < top_k; j++) {
             tmp[j] = j;
         }
-
-        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+        std::make_heap(tmp, tmp + top_k, above);
+        for (int64_t j = top_k; j < ne00; j++) {
+#if defined(__SSE2__)
+            for (const __m128 least = _mm_set1_ps(src_data[tmp[0]]); j + 16 <= ne00; j += 16) {
+                const __m128 a = _mm_or_ps(_mm_cmpgt_ps(_mm_loadu_ps(src_data + j),     least), _mm_cmpgt_ps(_mm_loadu_ps(src_data + j + 4),  least));
+                const __m128 b = _mm_or_ps(_mm_cmpgt_ps(_mm_loadu_ps(src_data + j + 8), least), _mm_cmpgt_ps(_mm_loadu_ps(src_data + j + 12), least));
+                if (_mm_movemask_ps(_mm_or_ps(a, b))) {
+                    break;
+                }
+            }
+            if (j >= ne00) {
+                break;
+            }
+#endif
+            if (src_data[j] > src_data[tmp[0]]) {
+                std::pop_heap(tmp, tmp + top_k, above);
+                tmp[top_k - 1] = j;
+                std::push_heap(tmp, tmp + top_k, above);
+            }
+        }
+        std::sort_heap(tmp, tmp + top_k, above);
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 

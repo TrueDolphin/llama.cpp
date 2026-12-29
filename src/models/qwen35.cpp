@@ -300,6 +300,43 @@ ggml_tensor * llama_model_qwen35::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated_silu);
 }
 
+// the whole attention layer in one op when other machines help with it, or null; wanted: the tokens whose output is needed, null = all
+static ggml_tensor * build_split_attn(
+        const llm_graph_context & g,
+        const llama_layer       & layer,
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor *             cur,
+        ggml_tensor *             rope,
+        ggml_tensor *             inp_pos,
+        ggml_tensor *             wanted,
+        float                     kq_scale,
+        int                       il) {
+    const ggml_split_dnet * split = llama_split_dnet();
+    if (!split) {
+        return nullptr;
+    }
+    const auto * mctx_cur = inp->mctx;
+    ggml_tensor * keys   = mctx_cur->get_k(g.ctx0, il)->view_src;
+    ggml_tensor * values = mctx_cur->get_v(g.ctx0, il)->view_src;
+    ggml_tensor * mask   = inp->self_attn_mask.raw;
+    const bool plain = g.cparams.causal_attn && g.cparams.flash_attn && !g.cparams.training && g.loras->empty() && mask && !inp->self_attn_mask.rows &&
+        !inp->self_k_rot[il] && !inp->self_v_rot[il] && !mctx_cur->get_k_scale(il) && !mctx_cur->get_v_scale(il) &&
+        layer.wq && layer.wk && layer.wv && !layer.wqkv && !layer.wq_b && !layer.wk_b && !layer.wv_b;
+    if (!plain) {
+        split->attn_changed(keys);
+        return nullptr;
+    }
+    const ggml_split_attn_layer parts = {
+        layer.wq, layer.wk, layer.wv, layer.attn_q_norm, layer.attn_k_norm, layer.wo, rope, keys, values, g.n_head, g.n_head_kv, g.hparams.f_norm_rms_eps, kq_scale,
+    };
+    ggml_tensor * out = split->attn_build(g.ctx0, &parts, cur, inp_pos, inp->get_k_idxs(), mask, wanted);
+    if (out) {
+        // the input this op doesn't need still gets memory, it is filled in for every graph
+        ggml_build_forward_expand(g.gf, inp->get_v_idxs());
+    }
+    return out;
+}
+
 ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             cur,
@@ -355,30 +392,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     // Attention computation
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    // the whole layer in one op when other machines help with it
-    if (const ggml_split_dnet * split = llama_split_dnet()) {
-        const auto & layer    = model.layers[il];
-        const auto * mctx_cur = inp->mctx;
-        ggml_tensor * keys   = mctx_cur->get_k(ctx0, il)->view_src;
-        ggml_tensor * values = mctx_cur->get_v(ctx0, il)->view_src;
-        ggml_tensor * mask   = inp->self_attn_mask.raw;
-        const bool plain = cparams.causal_attn && cparams.flash_attn && !cparams.training && loras->empty() && mask && !inp->self_attn_mask.rows &&
-            !inp->self_k_rot[il] && !inp->self_v_rot[il] && !mctx_cur->get_k_scale(il) && !mctx_cur->get_v_scale(il) &&
-            layer.wq && layer.wk && layer.wv && !layer.wqkv && !layer.wq_b && !layer.wk_b && !layer.wv_b;
-        const ggml_split_attn_layer parts = {
-            layer.wq, layer.wk, layer.wv, layer.attn_q_norm, layer.attn_k_norm, layer.wo, Kcur, keys, values, n_head, n_head_kv, hparams.f_norm_rms_eps, kq_scale,
-        };
-        if (!plain) {
-            split->attn_changed(keys);
-        } else if (ggml_tensor * out = split->attn_build(ctx0, &parts, cur, inp_pos, inp->get_k_idxs(), mask, inp_out_ids)) {
-            // the input this op doesn't need still gets memory, it is filled in for every graph
-            ggml_build_forward_expand(gf, inp->get_v_idxs());
-            if (inp_out_ids) {
-                out = ggml_get_rows(ctx0, out, inp_out_ids);
-            }
-            cb(out, "attn_output", il);
-            return out;
+    if (ggml_tensor * out = build_split_attn(*this, model.layers[il], inp, cur, Kcur, inp_pos, inp_out_ids, kq_scale, il)) {
+        if (inp_out_ids) {
+            out = ggml_get_rows(ctx0, out, inp_out_ids);
         }
+        cb(out, "attn_output", il);
+        return out;
     }
 
     cur = build_attn(inp,
@@ -689,10 +708,17 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
 
+    const float kq_scale = hparams.f_attention_scale == 0.0f
+            ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+
     static const bool kv_only = [] { const char * e = getenv("LLAMA_MTP_KV_ONLY"); return !e || e[0] != '0'; }();
     if (kv_only && n_outputs == 0 && !cparams.training && !inp_attn->self_k_rot[il] && !inp_attn->self_v_rot[il] &&
             !inp_attn->mctx->get_k_scale(il) && !inp_attn->mctx->get_v_scale(il)) {
         // nothing is scored, so later tokens only need the keys and values of these ones
+        if (ggml_tensor * out = build_split_attn(*this, layer, inp_attn, cur, Kcur, inp_pos, inp_out_ids, kq_scale, il)) {
+            ggml_build_forward_expand(gf, out);
+            return;
+        }
         const auto * mctx_cur = inp_attn->mctx;
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
@@ -703,16 +729,17 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         return;
     }
 
-    const float kq_scale = hparams.f_attention_scale == 0.0f
-            ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+    if (ggml_tensor * out = build_split_attn(*this, layer, inp_attn, cur, Kcur, inp_pos, nullptr, kq_scale, il)) {
+        cur = out;
+    } else {
+        cur = build_attn(inp_attn,
+                nullptr, nullptr,
+                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+        cb(cur, "mtp_attn_pregate", il);
 
-    cur = build_attn(inp_attn,
-            nullptr, nullptr,
-            Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
-    cb(cur, "mtp_attn_pregate", il);
-
-    cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
-    cur = build_lora_mm(layer.wo, cur);
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+        cur = build_lora_mm(layer.wo, cur);
+    }
     cb(cur, "mtp_attn_out", il);
 
     cur = ggml_add(ctx0, cur, inpSA);

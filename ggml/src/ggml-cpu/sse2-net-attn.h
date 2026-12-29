@@ -217,15 +217,16 @@ static void attn_job(attn & a, sse2attn::job & j, size_t part) {
     j.t0 = 0; j.n = p.n;
     j.act = A.act.data();
     j.sum = A.part[part].data();
+    j.chips = part == S.helpers;
     j.save = [&a](int64_t kv, int64_t t, const ggml_fp16_t * h) { attn_save(a, kv, t, h); };
     j.prepare();
 }
 
 template <typename Barrier>
-static void attn_rounds(sse2attn::job & j, const Barrier & barrier) {
-    j.round1(); barrier();
+static void attn_rounds(sse2attn::job & j, int ith, const Barrier & barrier) {
+    j.round1(ith, barrier);
     j.round2(); barrier();
-    j.round3(); barrier();
+    j.round3(ith, barrier);
 }
 
 // thread 0: earlier tokens the helpers lack, then the input to each of them
@@ -336,11 +337,11 @@ static bool attn_compute(const ggml_compute_params * params, ggml_tensor * dst, 
     if (one) TA.mark(0);
     if (ith == 0 && !S.peers.empty()) attn_send(a);
     if (one) TA.mark(1);
-    A.job.round1(); barrier();
+    A.job.round1(ith, barrier);
     if (one) TA.mark(2);
     A.job.round2(); barrier();
     if (one) TA.mark(3);
-    A.job.round3(); barrier();
+    A.job.round3(ith, barrier);
     if (one) TA.mark(4);
     if (ith == 0) attn_finish(a);
     if (one) TA.mark(5);
@@ -361,7 +362,7 @@ static bool attn_compute(const ggml_compute_params * params, ggml_tensor * dst, 
                 };
             }
             barrier();
-            attn_rounds(A.other, barrier);
+            attn_rounds(A.other, ith, barrier);
         }
         for (size_t i = 0; ith == 0 && i < S.helpers; i++) round_sums(A.part[i], A.plan.m, rows_out);
         if (ith == 0 && A.check) for (size_t i = 0; i < S.helpers; i++) {

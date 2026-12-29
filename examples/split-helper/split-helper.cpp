@@ -29,6 +29,8 @@ extern "C" bool sse2net_mul(const struct ggml_tensor * t, const void * act, int6
 extern "C" int64_t sse2gpu_begin(const struct ggml_tensor * t, const void * act, int64_t pool, int64_t n);
 extern "C" void sse2gpu_finish(float * dst, int64_t stride);
 extern "C" void sse2gpu_warm();
+extern "C" bool sse2gpu_layer_warm(const struct ggml_tensor * t);
+extern "C" void sse2gpu_layer_clear();
 
 struct held { ggml_context * ctx; ggml_backend_buffer_t buf; ggml_tensor * t; };
 
@@ -62,16 +64,19 @@ static void score(const held & h, const void * act, int64_t n, float * out, int6
     if (gpu) sse2gpu_finish(out - first, rows);
 }
 
+static void all_here() {
+    #pragma omp barrier
+}
+
 // this helper's slice of a whole feed-forward block for n vectors
 static void ffn_slice(sse2ffn::job & j, const held & up, const held & gate, const held & down, const char * act, int64_t n, float * out) {
-    j.up = up.t; j.gate = gate.t; j.down = down.t; j.first = 0; j.cols = down.t->ne[0]; j.n = n; j.act = act; j.out = out;
+    j.up = up.t; j.gate = gate.t; j.down = down.t; j.first = 0; j.cols = down.t->ne[0]; j.n = n; j.act = act; j.out = out; j.chips = true;
     j.prepare();
     #pragma omp parallel num_threads(2)
     {
-        #pragma omp for schedule(dynamic, 1)
-        for (int64_t i = 0; i < j.units1(); i++) j.run1(i);
-        #pragma omp for schedule(dynamic, 1)
-        for (int64_t i = 0; i < j.units2(); i++) j.run2(i);
+        const int ith = omp_get_thread_num();
+        j.round1(ith, all_here);
+        j.round2(ith, all_here);
     }
 }
 
@@ -101,14 +106,15 @@ static bool dnet_set(int fd, const split_msg & m, const std::vector<held> & mats
 
 template <typename Job>
 static void rounds(Job & j) {
+    j.chips = true;
     j.prepare();
     #pragma omp parallel num_threads(2)
     {
-        j.round1();
-        #pragma omp barrier
+        const int ith = omp_get_thread_num();
+        j.round1(ith, all_here);
         j.round2();
-        #pragma omp barrier
-        j.round3();
+        all_here();
+        j.round3(ith, all_here);
     }
 }
 
@@ -263,6 +269,7 @@ static void serve(int fd) {
         if (m.kind == SPLIT_SYNC) {
             const split_head h = { (uint32_t) mats.size(), 0 };
             sse2gpu_warm(); // set the chip up now, not during the first multiplication
+            for (const auto & h : mats) if (!sse2gpu_layer_warm(h.t)) break;
             fprintf(stderr, "helper: holding %zu matrices, %.0f MB of weights\n", mats.size(), bytes / 1e6);
             if (!split_send(fd, &h, sizeof(h))) break;
             continue;
@@ -470,6 +477,7 @@ static void serve(int fd) {
     spread("feed-forward blocks", blocks);
     spread("delta-net layers", layers);
     spread("attention layers", attentions);
+    sse2gpu_layer_clear();
     for (auto & h : mats) {
         ggml_backend_buffer_free(h.buf);
         ggml_free(h.ctx);

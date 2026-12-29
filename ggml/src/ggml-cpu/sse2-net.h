@@ -520,7 +520,6 @@ static struct {
     sse2ffn::job job;
     std::vector<char> act;
     std::vector<std::vector<float>> part; // the helpers' sums in order, then this machine's
-    std::atomic<int64_t> next1, next2;
     int64_t todo; // parts to compute here: 1, or all of them once a helper is lost
     const matrix * m;
 } F;
@@ -533,9 +532,8 @@ static void block_own(const ggml_tensor * up, const ggml_tensor * gate, const gg
     j.cols  = part == peers ? up->ne[1] - peers * each : each;
     j.down  = columns(down, j.first, j.cols);
     j.out   = F.part[(size_t) part].data();
+    j.chips = part == peers;
     j.prepare();
-    F.next1.store(0, std::memory_order_relaxed);
-    F.next2.store(0, std::memory_order_relaxed);
 }
 
 // thread 0: the input to every helper, the first group with the request, the rest a group for each in turn
@@ -558,8 +556,8 @@ static void block_finish(const ggml_tensor * up, const ggml_tensor * gate, const
     const size_t count = (size_t) (n * down->ne[1]);
     const auto alone = [&](size_t i) {
         block_own(up, gate, down, (int64_t) i, n);
-        for (int64_t k = 0; k < F.job.units1(); k++) F.job.run1(k);
-        for (int64_t k = 0; k < F.job.units2(); k++) F.job.run2(k);
+        F.job.round1(0, [] {});
+        F.job.round2(0, [] {});
         round_sums(F.part[i], n, down->ne[1]);
     };
     bool lost = S.off;
@@ -622,6 +620,7 @@ extern "C" void sse2ffn_compute(const struct ggml_compute_params * params, const
     }
     ggml_barrier(params->threadpool);
     const int64_t todo = F.todo;
+    const auto barrier = [&] { ggml_barrier(params->threadpool); };
     if (one) T.mark(0);
     if (ith == 0 && todo == 1) block_send(S.map.find(up->data)->second, S.map.find(gate->data)->second, n, cols);
     if (one) T.mark(1);
@@ -630,18 +629,15 @@ extern "C" void sse2ffn_compute(const struct ggml_compute_params * params, const
             if (ith == 0) block_own(up, gate, down, k - 1, n);
             ggml_barrier(params->threadpool);
         }
-        for (int64_t i; (i = F.next1.fetch_add(1, std::memory_order_relaxed)) < F.job.units1();) F.job.run1(i);
-        ggml_barrier(params->threadpool);
+        F.job.round1(ith, barrier);
         if (one && k == 0) T.mark(2);
-        for (int64_t i; (i = F.next2.fetch_add(1, std::memory_order_relaxed)) < F.job.units2();) F.job.run2(i);
-        if (todo > 1) ggml_barrier(params->threadpool);
+        F.job.round2(ith, barrier); // the check and the fallback reuse the job afterwards
     }
     if (todo > 1) {
         if (ith == 0) for (size_t i = 0; i + 1 < F.part.size(); i++) round_sums(F.part[i], n, rows_out);
         ggml_barrier(params->threadpool);
     }
     if (todo == 1) {
-        ggml_barrier(params->threadpool); // the check and the fallback reuse the job
         if (one) T.mark(3);
         if (ith == 0) block_finish(up, gate, down, n);
         if (one) T.mark(4);

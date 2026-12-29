@@ -121,10 +121,12 @@ struct job {
     std::vector<float> raw, fin;
     std::vector<char> q;
     std::unique_ptr<std::atomic<int>[]> left;
-    std::atomic<int64_t> next[3];
+    std::atomic<int64_t> next[5];
     int64_t cols, blocks, lots, pad, room = 0;
     int64_t down_rows() const { return out->ne[1]; }
     sse2ffn::slicer parts;
+    bool chips = false;           // the graphics chip may help
+    sse2ffn::chip qkvz, back;
 
     // one thread, before the rounds; the other threads may start once it is done
     void prepare() {
@@ -135,21 +137,43 @@ struct job {
         if (room < blocks) { room = blocks; left.reset(new std::atomic<int>[(size_t) room]); }
         for (int64_t i = 0; i < blocks; i++) left[i].store((int) (QK_K / l->dim), std::memory_order_relaxed);
         for (auto & x : next) x.store(0, std::memory_order_relaxed);
+        const ggml_tensor * t[4];
+        int64_t from[4], many[4];
+        for (int i = 0; i < 4; i++) { const int64_t p = turn(i); t[i] = own(p) ? l->z : l->in; from[i] = (own(p) ? 0 : p) * l->wide() + first * l->dim; many[i] = cols; }
+        const int64_t zero = 0, rows = out->ne[1];
+        qkvz.plan(sse2ffn::chip::NET_IN, 4, t, from, many, chips ? n : 0, false);
+        back.plan(sse2ffn::chip::NET_OUT, 1, &out, &zero, &rows, chips && last ? n : 0, true);
     }
+    bool own(int64_t part) const { return part == 3 && l->z != l->in; } // z in a matrix of its own
+    int64_t turn(int i) const { return l->z != l->in ? (i + 3) % 4 : i; } // the order of the parts: the first one is never the chip's, the others are alike
     float * mid(int64_t b, int64_t v) { return fin.data() + (b * pad + v) * QK_K; }
 
-    // the three rounds, by any number of threads, each round after all of the one before
-    void round1() { for (int64_t i; (i = next[0].fetch_add(1, std::memory_order_relaxed)) < lots * (4 * cols / PIECE);) rows(i); }
-    void round2() { for (int64_t i; (i = next[1].fetch_add(1, std::memory_order_relaxed)) < heads;) head(i); }
-    void round3() { for (int64_t i; last && (i = next[2].fetch_add(1, std::memory_order_relaxed)) < lots * (out->ne[1] / PIECE);) sums(i); }
-
+    // the three rounds, by any number of threads; the first and the last end with a barrier
     // 64 rows of q, k, v or z
-    void rows(int64_t unit) {
-        const int64_t per = 4 * cols / PIECE, v0 = unit / per * LOT, at = unit % per * PIECE;
-        const int64_t part = at / cols;
-        const bool own = part == 3 && l->z != l->in;
-        sse2net_mul(own ? l->z : l->in, act + (size_t) (v0 * l->in->ne[0] / QK_K) * sizeof(block_q8_K), std::min(LOT, n - v0),
-            raw.data() + v0 * 4 * cols + at, 4 * cols, (own ? 0 : part) * l->wide() + first * l->dim + at % cols, PIECE);
+    template <typename Barrier> void round1(int ith, const Barrier & barrier) {
+        int64_t here = 0;
+        for (int p = 0; p < 4; p++) here += qkvz.here(p);
+        share_step(qkvz, act, next, lots, here, 4 * cols - here, ith, barrier, [&](int64_t lot, int64_t at, bool its) {
+            const int64_t v0 = lot * LOT, nv = std::min(LOT, n - v0);
+            int p = 0;
+            for (int64_t k; at >= (k = its ? cols - qkvz.here(p) : qkvz.here(p)); p++) at -= k;
+            if (its) at += qkvz.here(p);
+            float * o = raw.data() + (v0 * 4 + turn(p)) * cols + at;
+            if (its) qkvz.get(p, v0, nv, at, PIECE, o, 4 * cols);
+            else sse2net_mul(qkvz.t[p], act + (size_t) (v0 * l->in->ne[0] / QK_K) * sizeof(block_q8_K), nv, o, 4 * cols, qkvz.first[p] + at, PIECE);
+        });
+    }
+    void round2() { for (int64_t i; (i = next[2].fetch_add(1, std::memory_order_relaxed)) < heads;) head(i); }
+    // 64 rows of the output matrix
+    template <typename Barrier> void round3(int ith, const Barrier & barrier) {
+        if (!last) { barrier(); return; } // the first thread sets up the next step right after this
+        share_step(back, q.data(), next + 3, lots, back.here(0), back.take[0], ith, barrier, [&](int64_t lot, int64_t r, bool its) {
+            const int64_t v0 = lot * LOT, nv = std::min(LOT, n - v0), rows = out->ne[1];
+            if (its) r += back.here(0);
+            if (its) back.get(0, v0, nv, r, PIECE, sum + v0 * rows + r, rows);
+            else sse2net_mul(out, q.data() + (size_t) (v0 * blocks) * sizeof(block_q8_K), nv, sum + v0 * rows + r, rows, r, PIECE);
+            parts.done(sum, rows, v0, nv, r);
+        });
     }
 
     // x scaled to root mean square 1, with ggml's own rounding
@@ -227,13 +251,6 @@ struct job {
         if (left[b].fetch_sub(1, std::memory_order_acq_rel) != 1) return; // whoever completes a block of 256 quantises it
         const size_t row = (size_t) blocks * sizeof(block_q8_K);
         for (int64_t v = 0; v < n; v += 4) sse2ffn::pack(mid(b, v), QK_K, std::min<int64_t>(4, n - v), q.data() + (size_t) v * row, (size_t) b, QK_K);
-    }
-
-    // 64 rows of the output matrix
-    void sums(int64_t unit) {
-        const int64_t per = out->ne[1] / PIECE, v0 = unit / per * LOT, r = unit % per * PIECE;
-        sse2net_mul(out, q.data() + (size_t) (v0 * blocks) * sizeof(block_q8_K), std::min(LOT, n - v0), sum + v0 * out->ne[1] + r, out->ne[1], r, PIECE);
-        parts.done(sum, out->ne[1], v0, std::min(LOT, n - v0), r);
     }
 };
 

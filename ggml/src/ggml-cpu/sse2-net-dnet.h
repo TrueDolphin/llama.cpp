@@ -140,6 +140,7 @@ static void dnet_job(dnet & d, sse2dnet::job & j, size_t part, const step & s, b
     j.gate = s.gb.data() + j.first;
     j.beta = j.gate + s.n * d.l.all;
     j.sum  = N.part[part].data();
+    j.chips = part == S.helpers;
     j.prepare();
 }
 
@@ -151,9 +152,9 @@ static void dnet_replay(dnet & d, int ith, bool now, const Barrier & barrier) {
         const bool last = k == d.logged;
         if (ith == 0) dnet_job(d, N.other, i, last ? N.now : d.log[k], last);
         barrier();
-        N.other.round1(); barrier();
+        N.other.round1(ith, barrier);
         N.other.round2(); barrier();
-        N.other.round3(); barrier();
+        N.other.round3(ith, barrier);
     }
 }
 
@@ -385,11 +386,11 @@ extern "C" bool sse2dnet_compute(const struct ggml_compute_params * params, stru
     if (one) TN.mark(0);
     if (ith == 0 && !S.peers.empty()) dnet_send(d, u.clear);
     if (one) TN.mark(1);
-    N.job.round1(); barrier();
+    N.job.round1(ith, barrier);
     if (one) TN.mark(2);
     N.job.round2(); barrier();
     if (one) TN.mark(3);
-    N.job.round3(); barrier();
+    N.job.round3(ith, barrier);
     if (one) TN.mark(4);
     if (ith == 0) dnet_finish(d);
     if (one) TN.mark(5);

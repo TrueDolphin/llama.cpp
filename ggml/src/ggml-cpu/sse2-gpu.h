@@ -10,6 +10,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 extern "C" bool sse2net_mul(const struct ggml_tensor * t, const void * act, int64_t n, float * out, int64_t stride, int64_t first, int64_t count);
@@ -152,6 +155,29 @@ void main() {
 }
 )";
 
+// SHADER4 written out without loops: every activation then has a fixed place, which this chip reads from its constant store instead of fetching it from memory
+static std::string flat4() {
+    std::string s(SHADER4, strstr(SHADER4, "  vec4 total"));
+    s += "  vec4 total = vec4(0.0), sum, sc, x, y, z, w;\n  uvec4 sw, u;\n";
+    char t[900];
+    for (int g = 0; g < 128; g++) { // 16 weights each
+        const int b = g / 16, k = g * 16;
+        if (g % 16 == 0) { snprintf(t, sizeof(t), "  sum = vec4(0.0); sw = texelFetch(st, int(row * 8u + %du));\n", b); s += t; }
+        if (g % 4 == 0) { snprintf(t, sizeof(t), "  sc = unpackUnorm4x8(sw[%d]) * 255.0 - 128.0;\n", g / 4 % 4); s += t; }
+        snprintf(t, sizeof(t), "  u = texelFetch(wt, int(row * 128u + %du)); x = unpackUnorm4x8(u.x); y = unpackUnorm4x8(u.y); z = unpackUnorm4x8(u.z); w = unpackUnorm4x8(u.w);\n  sum += sc[%d] * (", g, g % 4);
+        s += t;
+        for (int i = 0; i < 4; i++) {
+            const char c = "xyzw"[i];
+            snprintf(t, sizeof(t), "vec4(dot(%c, a[%d]), dot(%c, a[%d]), dot(%c, a[%d]), dot(%c, a[%d])) %c ", c, k + i, c, k + i + 4, c, k + i + 8, c, k + i + 12, i < 3 ? '+' : '-');
+            s += t;
+        }
+        snprintf(t, sizeof(t), "asum[%d]);\n", g);
+        s += t;
+        if (g % 16 == 15) { snprintf(t, sizeof(t), "  total += sum * ad[%d] * d%d[%d];\n", b, b / 4, b % 4); s += t; }
+    }
+    return s + strstr(SHADER4, "  total *= 255.0;");
+}
+
 // the few EGL and GL entry points used, looked up at run time so nothing new is needed to build
 #define SSE2G_GL(X) \
     X(unsigned, glCreateShader, (unsigned)) X(void, glShaderSource, (unsigned, int, const char * const *, const int *)) \
@@ -166,6 +192,7 @@ void main() {
     X(void, glDeleteBuffers, (int, const unsigned *)) X(void, glDeleteTextures, (int, const unsigned *)) \
     X(void, glDispatchCompute, (unsigned, unsigned, unsigned)) X(void, glMemoryBarrier, (unsigned)) \
     X(void, glFlush, (void)) X(void, glFinish, (void)) \
+    X(void, glGenQueries, (int, unsigned *)) X(void, glQueryCounter, (unsigned, unsigned)) X(void, glGetQueryObjectui64v, (unsigned, unsigned, unsigned long long *)) X(void, glGetInteger64v, (unsigned, long long *)) \
     X(void, glDeleteShader, (unsigned)) X(void, glGetIntegerv, (unsigned, int *)) X(unsigned, glGetError, (void))
 
 #define SSE2G_DECL(r, name, args) static r (*name) args;
@@ -193,6 +220,7 @@ static const char * build(const char * text, unsigned & prog) {
 
 // context and shaders, once per program
 static const char * init() {
+    setenv("RADEON_THREAD", "0", 0); // the driver's own thread would wait for a core while all of them calculate, so the caller submits
     void * lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) return "libEGL.so.1 not found";
     auto proc = (void * (*) (const char *)) dlsym(lib, "eglGetProcAddress");
@@ -211,10 +239,13 @@ static const char * init() {
 #define SSE2G_LOAD(r, name, args) name = (r (*) args) proc(#name); if (!name) return "missing " #name;
     SSE2G_GL(SSE2G_LOAD)
 
-    if (const char * why = build(SHADER, S.prog[0])) return why;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (const char * why = build(SHADER, S.prog[0])) return why; // one vector gains nothing without loops
+    const std::string many = envi("GGML_GPU_SCORE_LOOPS") ? SHADER4 : flat4();
     int room = 0;
     glGetIntegerv(0x8A30, &room); // largest uniform block
-    const char * why = room < (int) (4 * ONE * 4) ? "uniform blocks are too small" : build(SHADER4, S.prog[1]);
+    const char * why = room < (int) (4 * ONE * 4) ? "uniform blocks are too small" : build(many.c_str(), S.prog[1]);
+    if (envi("GGML_GPU_SCORE_LOG")) fprintf(stderr, "gpu-score: shaders ready after %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     S.four = !why;
     if (why) fprintf(stderr, "gpu-score: single tokens only, %s\n", why);
     glGenBuffers(1, &S.out);
@@ -254,13 +285,26 @@ static const char * upload() {
     return nullptr;
 }
 
-// make the chip usable from this thread
+// make the chip usable from this thread, and give it up again
+static bool context() {
+    static bool failed = false;
+    const char * why = nullptr;
+    if (failed) return false;
+    static thread_local bool mine = false; // it stays with the thread that used it first, changing hands costs time at every step
+    if (mine) return true;
+    if (!S.ctx) why = init();
+    else if (!eglMakeCurrent_(S.dpy, nullptr, nullptr, S.ctx)) why = "another thread has the chip";
+    mine = !why;
+    if (why) fprintf(stderr, "gpu-score: off, %s\n", why);
+    failed = why != nullptr;
+    return !failed;
+}
+static void leave() {}
+
 static bool ready() {
     if (S.failed || !S.matrix) return false;
-    const char * why = nullptr;
-    if (!S.ctx) why = init();
-    else eglMakeCurrent_(S.dpy, nullptr, nullptr, S.ctx);
-    if (!why && S.fresh) why = upload();
+    if (!context()) { S.failed = true; return false; }
+    const char * why = S.fresh ? upload() : nullptr;
     if (why) {
         fprintf(stderr, "gpu-score: off, %s\n", why);
         S.failed = true;
@@ -383,13 +427,15 @@ static void finish(float * dst, int64_t stride) {
         l = {};
     }
     if (envi("GGML_GPU_SCORE_VERIFY")) verify(at, stride);
-    eglMakeCurrent_(S.dpy, nullptr, nullptr, nullptr);
+    leave();
 }
 
 } // namespace sse2g
 
+#include "sse2-gpu-layer.h"
+
 // for split-helper.cpp, which links llama.cpp's CPU library
 extern "C" int64_t sse2gpu_begin(const struct ggml_tensor * t, const void * act, int64_t pool, int64_t n) { sse2g::begin(t, act, pool, n); return sse2g::rows; }
 extern "C" void sse2gpu_finish(float * dst, int64_t stride) { sse2g::finish(dst, stride); }
-extern "C" void sse2gpu_warm() { if (sse2g::ready()) sse2g::eglMakeCurrent_(sse2g::S.dpy, nullptr, nullptr, nullptr); }
+extern "C" void sse2gpu_warm() { if (sse2g::ready()) sse2g::leave(); }
 #endif

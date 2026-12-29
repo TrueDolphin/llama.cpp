@@ -158,10 +158,12 @@ struct job {
     std::vector<float> raw_q, raw_kv, fin;
     std::vector<char> q8;
     std::unique_ptr<std::atomic<int>[]> left;
-    std::atomic<int64_t> next[3];
+    std::atomic<int64_t> next[5];
     int64_t cols, blocks, lots, wlots, wpad, qrows, krows, room = 0;
     int64_t down_rows() const { return out->ne[1]; }
     sse2ffn::slicer parts;
+    bool chips = false;        // the graphics chip may help
+    sse2ffn::chip ask, back;   // with q, and with the output matrix
 
     // key heads that heads [first, first+heads) read
     void keys_of_heads() { kv0 = first / l->ratio(); kvs = (first + heads - 1) / l->ratio() + 1 - kv0; }
@@ -178,19 +180,36 @@ struct job {
         if (room < lots * kvs) { room = lots * kvs; left.reset(new std::atomic<int>[(size_t) room]); }
         for (int64_t i = 0; i < lots * kvs; i++) left[i].store((int) (2 * l->dim / PIECE), std::memory_order_relaxed);
         for (auto & x : next) x.store(0, std::memory_order_relaxed);
+        const int64_t from = (first - l->q_first) * 2 * l->dim, zero = 0, rows = out->ne[1];
+        ask.plan(sse2ffn::chip::LOOK_IN, 1, &l->q, &from, &qrows, chips ? n : 0, true);
+        back.plan(sse2ffn::chip::LOOK_OUT, 1, &out, &zero, &rows, chips ? m : 0, true);
     }
     float * mid(int64_t b, int64_t w) { return fin.data() + (b * wpad + w) * QK_K; }
 
-    // the three rounds, by any number of threads, each round after all of the one before
-    void round1() { for (int64_t i; (i = next[0].fetch_add(1, std::memory_order_relaxed)) < lots * ((qrows + krows) / PIECE);) rows(i); }
-    void round2() { for (int64_t i; (i = next[1].fetch_add(1, std::memory_order_relaxed)) < blocks * wlots;) block(i / wlots, i % wlots * LOT); }
-    void round3() { for (int64_t i; (i = next[2].fetch_add(1, std::memory_order_relaxed)) < wlots * (out->ne[1] / PIECE);) sums(i); }
+    // the three rounds, by any number of threads; the first and the last end with a barrier
+    template <typename Barrier> void round1(int ith, const Barrier & barrier) {
+        share_step(ask, act, next, lots, ask.here(0) + krows, ask.take[0], ith, barrier, [&](int64_t lot, int64_t at, bool its) {
+            const int64_t v0 = lot * LOT, here = ask.here(0);
+            if (its) ask.get(0, v0, std::min(LOT, n - v0), here + at, PIECE, raw_q.data() + v0 * qrows + here + at, qrows);
+            else rows(lot, at < here ? at : at - here + qrows);
+        });
+    }
+    void round2() { for (int64_t i; (i = next[2].fetch_add(1, std::memory_order_relaxed)) < blocks * wlots;) block(i / wlots, i % wlots * LOT); }
+    // 64 rows of the output matrix
+    template <typename Barrier> void round3(int ith, const Barrier & barrier) {
+        share_step(back, q8.data(), next + 3, wlots, back.here(0), back.take[0], ith, barrier, [&](int64_t lot, int64_t r, bool its) {
+            const int64_t v0 = lot * LOT, nv = std::min(LOT, m - v0), all = out->ne[1];
+            if (its) r += back.here(0);
+            if (its) back.get(0, v0, nv, r, PIECE, sum + v0 * all + r, all);
+            else sse2net_mul(out, q8.data() + (size_t) (v0 * blocks) * sizeof(block_q8_K), nv, sum + v0 * all + r, all, r, PIECE);
+            parts.done(sum, all, v0, nv, r);
+        });
+    }
 
     // 64 rows of q, k or v; whoever completes the key and value of a head puts them in their cells
-    void rows(int64_t unit) {
-        const int64_t per = (qrows + krows) / PIECE, lot = unit / per, v0 = lot * LOT, nv = std::min(LOT, n - v0), d = l->dim;
+    void rows(int64_t lot, int64_t at) {
+        const int64_t v0 = lot * LOT, nv = std::min(LOT, n - v0), d = l->dim;
         const char * a = act + (size_t) (v0 * l->q->ne[0] / QK_K) * sizeof(block_q8_K);
-        int64_t at = unit % per * PIECE;
         if (at < qrows) {
             sse2net_mul(l->q, a, nv, raw_q.data() + v0 * qrows + at, qrows, (first - l->q_first) * 2 * d + at, PIECE);
             return;
@@ -246,13 +265,6 @@ struct job {
         }
         const size_t row = (size_t) blocks * sizeof(block_q8_K);
         for (int64_t w = w1; w < w1 + nw; w += 4) sse2ffn::pack(mid(b, w), QK_K, std::min<int64_t>(4, w1 + nw - w), q8.data() + (size_t) w * row, (size_t) b, QK_K);
-    }
-
-    // 64 rows of the output matrix
-    void sums(int64_t unit) {
-        const int64_t per = out->ne[1] / PIECE, v0 = unit / per * LOT, r = unit % per * PIECE;
-        sse2net_mul(out, q8.data() + (size_t) (v0 * blocks) * sizeof(block_q8_K), std::min(LOT, m - v0), sum + v0 * out->ne[1] + r, out->ne[1], r, PIECE);
-        parts.done(sum, out->ne[1], v0, std::min(LOT, m - v0), r);
     }
 };
 
