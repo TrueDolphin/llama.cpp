@@ -79,6 +79,38 @@ struct gates {
         return true;
     }
 
+    // the part of the sums that belongs to blocks [b0, b1) of a token's input, for all rows
+    void part(const block_q8_0 * x, const float * x_scale, int64_t b0, int64_t b1, float * sums) const {
+        const int64_t blocks = cols / QK8_0;
+        for (int64_t r = 0; r < 2 * heads; r++) {
+            const int8_t * w = q.data() + r * cols;
+            const float * d = scale.data() + r * blocks;
+            float sum = 0;
+            for (int64_t b = b0; b < b1; b++) sum += (float) dot(w + b * QK8_0, x[b].qs) * (d[b] * x_scale[b]);
+            sums[r] = sum;
+        }
+    }
+    // from the whole sums to the gates and betas of heads [first, first + some)
+    void finish(const float * sums, int64_t first, int64_t some, float * gate, float * beta) const {
+        for (int64_t h = first; h < first + some; h++) {
+            const float s = sums[h] + bias[h];
+            gate[h] = (s > 20.0f ? s : log1pf(expf(s))) * a[h];
+            beta[h] = 1.f / (1.f + expf(-sums[heads + h]));
+        }
+    }
+    static int dot(const int8_t * w, const int8_t * x) {
+        __m128i acc = _mm_setzero_si128();
+        for (int k = 0; k < QK8_0; k += 16) {
+            const __m128i u = _mm_loadu_si128((const __m128i *) (w + k)), v = _mm_loadu_si128((const __m128i *) (x + k));
+            const __m128i ul = _mm_srai_epi16(_mm_unpacklo_epi8(u, u), 8), uh = _mm_srai_epi16(_mm_unpackhi_epi8(u, u), 8);
+            const __m128i vl = _mm_srai_epi16(_mm_unpacklo_epi8(v, v), 8), vh = _mm_srai_epi16(_mm_unpackhi_epi8(v, v), 8);
+            acc = _mm_add_epi32(acc, _mm_add_epi32(_mm_madd_epi16(ul, vl), _mm_madd_epi16(uh, vh)));
+        }
+        acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4e));
+        acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0xb1));
+        return _mm_cvtsi128_si32(acc);
+    }
+
     // rows [from, to) for one quantised token: gates to gate[head], betas to beta[head]
     void run(const block_q8_0 * x, const float * x_scale, int64_t from, int64_t to, float * gate, float * beta) const {
         const int64_t blocks = cols / QK8_0;
@@ -87,16 +119,7 @@ struct gates {
             const float * d = scale.data() + r * blocks;
             float sum = 0;
             for (int64_t b = 0; b < blocks; b++) {
-                __m128i acc = _mm_setzero_si128();
-                for (int k = 0; k < QK8_0; k += 16) {
-                    const __m128i u = _mm_loadu_si128((const __m128i *) (w + b * QK8_0 + k)), v = _mm_loadu_si128((const __m128i *) (x[b].qs + k));
-                    const __m128i ul = _mm_srai_epi16(_mm_unpacklo_epi8(u, u), 8), uh = _mm_srai_epi16(_mm_unpackhi_epi8(u, u), 8);
-                    const __m128i vl = _mm_srai_epi16(_mm_unpacklo_epi8(v, v), 8), vh = _mm_srai_epi16(_mm_unpackhi_epi8(v, v), 8);
-                    acc = _mm_add_epi32(acc, _mm_add_epi32(_mm_madd_epi16(ul, vl), _mm_madd_epi16(uh, vh)));
-                }
-                acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4e));
-                acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0xb1));
-                sum += (float) _mm_cvtsi128_si32(acc) * (d[b] * x_scale[b]);
+                sum += (float) dot(w + b * QK8_0, x[b].qs) * (d[b] * x_scale[b]);
             }
             if (r < heads) {
                 sum += bias[r];

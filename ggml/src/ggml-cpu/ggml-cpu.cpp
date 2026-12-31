@@ -787,7 +787,7 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
 #if defined(__SSE2__) && !defined(__AVX__) && defined(__linux__)
     if (strcmp(name, "ggml_split_dnet") == 0) {
-        return (void *)sse2dnet_api();
+        return const_cast<ggml_split_dnet *>(sse2dnet_api());
     }
 #endif
 

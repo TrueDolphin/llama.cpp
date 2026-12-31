@@ -106,15 +106,32 @@ static void attn_release(const ggml_tensor * keys) {
     for (auto & a : A.all) if (a->keys && a->keys == keys->data) { attn_forget(*a); a->keys = nullptr; a->told = false; a->l.past.clear(); }
 }
 
+// in the layout and of a type that sse2net_mul can take with the 8-bit input of whole layers
+static bool packed(const ggml_tensor * t) {
+    return t->extra && t->buffer && ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cpu_repack_buffer_type() && ggml_n_dims(t) == 2 && t->ne[0] % QK_K == 0 &&
+        (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K);
+}
+
+// one line why whole layers of a kind are shared matrix by matrix, if there are helpers at all
+static void not_whole(const char * what, const char * why) {
+    fprintf(stderr, "split: %s layers are not shared as a whole because %s\n", what, why);
+}
+
 static void attn_mark(ggml_tensor *, int, int, void *) { GGML_ABORT("the CPU backend runs this op itself"); }
 
-static ggml_tensor * attn_build(ggml_context * ctx, const ggml_split_attn_layer * b, ggml_tensor * x, ggml_tensor * pos, ggml_tensor * cells, ggml_tensor * mask, ggml_tensor * want) {
+// this layer, or null if it can't be shared as a whole
+static attn * attn_find(const ggml_split_attn_layer * b, const ggml_tensor * cells, const ggml_tensor * mask) {
     static const int mode = (int) env("GGML_SPLIT_ATTN", 1);
     if (mode == 0 || !b->q->data || !b->k->data || !b->v->data || !b->out->data || !b->keys->data || !b->values->data) return nullptr;
     const auto q = S.map.find(b->q->data);
     const auto k = S.extra.find(b->k->data), v = S.extra.find(b->v->data), out = S.extra.find(b->out->data);
     const bool held = q != S.map.end() && k != S.extra.end() && v != S.extra.end() && out != S.extra.end();
-    if (!held && (mode != 2 || S.tried)) return nullptr;
+    if (!held && (mode != 2 || S.tried)) {
+        static bool said = false;
+        if (!said && S.helpers > 0) not_whole("attention", "the helpers don't hold their matrices in blocks of 256 columns: too small, or this many machines need a larger GGML_SPLIT_OWN_ATTN");
+        said = said || S.helpers > 0;
+        return nullptr;
+    }
     const int64_t all = b->n_head, kv_all = b->n_head_kv, dim = all > 0 ? b->out->ne[0] / all : 0, size = b->keys->ne[1];
     const int32_t * rope = b->rope->op_params;
     const char * why = nullptr;
@@ -125,6 +142,7 @@ static ggml_tensor * attn_build(ggml_context * ctx, const ggml_split_attn_layer 
     else if (b->keys->type != GGML_TYPE_F16 || b->values->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 || cells->type != GGML_TYPE_I64 || b->q_norm->type != GGML_TYPE_F32 || b->k_norm->type != GGML_TYPE_F32) why = "of its number types";
     else if (b->rope->op != GGML_OP_ROPE || b->rope->src[2] || rope[1] < 8 || rope[1] > dim || rope[1] % 8 || rope[15] != 0 || rope[2] == GGML_ROPE_TYPE_NORMAL || rope[2] == GGML_ROPE_TYPE_VISION) why = "of its positions";
     else if (held && (q->second.each[0] != q->second.each[1] || q->second.each[0] != 2 * out->second.each[0] || out->second.each[0] % dim)) why = "of how its matrices are divided";
+    if (!why && !held && !(packed(b->q) && packed(b->k) && packed(b->v) && packed(b->out))) why = "of the types of its matrices";
     attn * a = nullptr;
     for (auto & i : A.all) if (i->l.q->data == b->q->data) a = i.get();
     if (!why && a && a->keys && a->keys != b->keys->data) why = "another context uses the helpers";
@@ -169,6 +187,12 @@ static ggml_tensor * attn_build(ggml_context * ctx, const ggml_split_attn_layer 
         a->here.assign((size_t) kv_all, std::vector<uint8_t>((size_t) size, 0));
         a->told = false;
     }
+    return a;
+}
+
+static ggml_tensor * attn_build(ggml_context * ctx, const ggml_split_attn_layer * b, ggml_tensor * x, ggml_tensor * pos, ggml_tensor * cells, ggml_tensor * mask, ggml_tensor * want) {
+    attn * a = attn_find(b, cells, mask);
+    if (!a) return nullptr;
     ggml_tensor * args[5] = { x, pos, cells, mask, want };
     return ggml_custom_4d(ctx, GGML_TYPE_F32, b->out->ne[1], x->ne[1], 1, 1, args, want ? 5 : 4, attn_mark, GGML_N_TASKS_MAX, a);
 }
@@ -204,7 +228,8 @@ static void attn_plan(const attn & a, const ggml_tensor * pos, const ggml_tensor
     GGML_ASSERT(A.plan.read(n, a.l.cells));
 }
 
-static void attn_job(attn & a, sse2attn::job & j, size_t part) {
+// everything of a job but prepare()
+static void attn_part(attn & a, sse2attn::job & j, size_t part) {
     const sse2attn::plan & p = A.plan;
     j.l = &a.l; j.p = &p; j.table = A.turns.table.data();
     j.first = (int64_t) part * a.each;
@@ -219,8 +244,9 @@ static void attn_job(attn & a, sse2attn::job & j, size_t part) {
     j.sum = A.part[part].data();
     j.chips = part == S.helpers;
     j.save = [&a](int64_t kv, int64_t t, const ggml_fp16_t * h) { attn_save(a, kv, t, h); };
-    j.prepare();
+    j.parts.box = nullptr;
 }
+static void attn_job(attn & a, sse2attn::job & j, size_t part) { attn_part(a, j, part); j.prepare(); }
 
 template <typename Barrier>
 static void attn_rounds(sse2attn::job & j, int ith, const Barrier & barrier) {
@@ -229,12 +255,9 @@ static void attn_rounds(sse2attn::job & j, int ith, const Barrier & barrier) {
     j.round3(ith, barrier);
 }
 
-// thread 0: earlier tokens the helpers lack, then the input to each of them
-static void attn_send(attn & a) {
-    if (!S.synced) { sync(); if (S.off) return; }
-    if (S.pending) { drain(); if (S.off) return; }
+// thread 0: earlier tokens the helpers lack
+static void attn_ready(attn & a) {
     if (!a.told) { attn_tell(a); if (S.off) return; }
-    const sse2attn::plan & p = A.plan;
     const std::vector<int32_t> lack = attn_lacking(a.there);
     const int64_t d = a.l.dim;
     for (size_t i = 0; !lack.empty() && i < S.peers.size(); i++) {
@@ -250,6 +273,16 @@ static void attn_send(attn & a) {
         if (!attn_ask(S.peers[i], a, SPLIT_ATTN_PUT, (uint32_t) lack.size(), (uint32_t) from, (uint32_t) (to - from)) ||
             !split_send2(S.peers[i].fd, lack.data(), lack.size() * sizeof(int32_t), A.box.data(), A.box.size() * sizeof(ggml_fp16_t))) { drop("send failed", S.peers[i].name); return; }
     }
+}
+
+// thread 0: the same, then the input to each of them
+static void attn_send(attn & a) {
+    if (!S.synced) { sync(); if (S.off) return; }
+    if (S.pending) { drain(); if (S.off) return; }
+    attn_ready(a);
+    if (S.off) return;
+    const sse2attn::plan & p = A.plan;
+    for (auto & q : S.peers) split_window(q.fd, p.n);
     const size_t vec = (size_t) (a.l.q->ne[0] / QK_K) * sizeof(block_q8_K), bytes = (size_t) split_vectors(p.n) * vec, group = (size_t) split_group(p.n) * vec, words = p.raw.size() * sizeof(int32_t);
     split_msg m = {};
     m.magic = SPLIT_MAGIC; m.kind = SPLIT_ATTN; m.type = !S.exact; m.id = a.id; m.n = (uint32_t) p.n; m.count = (uint32_t) p.raw.size();

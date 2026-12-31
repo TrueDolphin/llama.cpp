@@ -1279,6 +1279,9 @@ enum llama_pooling_type llama_context::pooling_type() const {
 
 float * llama_context::get_logits() {
     output_reorder();
+    for (size_t i = 0; i < logits_lists.size(); i++) {
+        output_fill(i);
+    }
 
     return logits.data;
 }
@@ -1312,6 +1315,76 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
     return j;
 }
 
+const llama_context::logits_list * llama_context::get_logits_list_ith(int32_t i) {
+    output_reorder();
+
+    if (i >= (int32_t) output_ids.size() || (i >= 0 ? output_ids[i] : (int32_t) n_outputs + i) < 0) {
+        return nullptr;
+    }
+
+    const size_t j = output_resolve_row(i);
+    return j < logits_lists.size() && logits_lists[j].on ? &logits_lists[j] : nullptr;
+}
+
+void llama_context::output_fill(int64_t row) {
+    if (row >= (int64_t) logits_lists.size() || !logits_lists[row].on) {
+        return;
+    }
+
+    logits_list & l = logits_lists[row];
+    float * out = logits.data + row*model.vocab.n_tokens();
+    std::fill(out, out + model.vocab.n_tokens(), l.other);
+    for (const auto & x : l.data) {
+        out[x.id] = x.logit;
+    }
+    l.on = false; // the caller may change the row
+}
+
+void llama_context::output_logits(const ggml_tensor * t, int64_t first, int64_t n) {
+    const int64_t n_vocab = model.vocab.n_tokens();
+
+    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), const_cast<ggml_tensor *>(t));
+    GGML_ASSERT(backend_res != nullptr);
+    GGML_ASSERT(logits.data != nullptr);
+    GGML_ASSERT((first + n)*n_vocab <= (int64_t) logits.size);
+
+    // what sse2net::finish() of the processor writes
+    struct head { uint32_t magic[2]; uint32_t count; float other; };
+    struct item { uint32_t row; float score; };
+
+    const auto listed = [&](int64_t i) {
+        const head * h = (const head *) ((const float *) t->data + i*n_vocab);
+        return h->magic[0] == 0x7fa0f5e1u && h->magic[1] == 0xffb1c3d7u ? h : nullptr;
+    };
+
+    if (n > 0 && t->op_params[LLAMA_LIST_PARAM] == LLAMA_LIST_OK && ggml_backend_buffer_is_host(t->view_src ? t->view_src->buffer : t->buffer)) {
+        ggml_backend_synchronize(backend_res);
+        if (listed(0)) {
+            if ((int64_t) logits_lists.size() < first + n) {
+                logits_lists.resize(first + n);
+            }
+            for (int64_t i = 0; i < n; i++) {
+                const head * h = listed(i);
+                GGML_ASSERT(h != nullptr);
+                const item * from = (const item *) (h + 1);
+                logits_list & l = logits_lists[first + i];
+                l.data.resize(h->count);
+                for (uint32_t k = 0; k < h->count; k++) {
+                    l.data[k] = llama_token_data{(llama_token) from[k].row, from[k].score, 0.0f};
+                }
+                l.other = h->other;
+                l.on    = true;
+            }
+            return;
+        }
+    }
+
+    for (int64_t i = first; i < std::min<int64_t>(first + n, logits_lists.size()); i++) {
+        logits_lists[i].on = false;
+    }
+    ggml_backend_tensor_get_async(backend_res, t, logits.data + first*n_vocab, 0, n*n_vocab*sizeof(float));
+}
+
 float * llama_context::get_logits_ith(int32_t i) {
     output_reorder();
 
@@ -1321,6 +1394,7 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
+        output_fill(j);
         return logits.data + j*model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
@@ -2121,7 +2195,6 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     // eagle3/DFlash: features as encoder input, and non-draft paths fall back to model's input dim
-    const int64_t n_vocab = model.vocab.n_tokens();
 
     // note: during encode, we skip position continuity checks and output all tokens
     //       a decoder without memory (see decode()) outputs the marked tokens, unless it extracts embeddings
@@ -2209,11 +2282,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     // extract logits
     if (logits.data && t_logits) {
-        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-        GGML_ASSERT(backend_res != nullptr);
-        GGML_ASSERT(logits.data != nullptr);
-
-        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+        output_logits(t_logits, 0, n_outputs);
     }
 
     // extract embeddings
@@ -2663,17 +2732,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
-
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
-
-            if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
-            }
+            GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
+            output_logits(t_logits, n_outputs_prev, n_outputs);
         }
 
         // extract embeddings
@@ -2966,6 +3026,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     uint8_t * base = (uint8_t *) output_base;
 
     logits = has_logits ? buffer_view<float>{output_base, logits.size} : buffer_view<float>{nullptr, 0};
+    for (auto & l : logits_lists) {
+        l.on = false;
+    }
     offset += logits.size * sizeof(float);
 
     embd = has_embd ? buffer_view<float>{(float *) (base + offset), embd.size} : buffer_view<float>{nullptr, 0};
@@ -3075,6 +3138,12 @@ void llama_context::output_reorder() {
         const uint64_t i1 = output_swaps[s].i1;
 
         if (logits.size > 0) {
+            if (std::max(i0, i1) < logits_lists.size()) {
+                std::swap(logits_lists[i0], logits_lists[i1]);
+            } else {
+                output_fill(i0);
+                output_fill(i1);
+            }
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
@@ -4969,6 +5038,19 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     }
 
     return res;
+}
+
+const llama_token_data * llama_get_logits_list_ith(llama_context * ctx, int32_t i, size_t * n, float * other) {
+    ctx->synchronize();
+
+    const auto * l = ctx->get_logits_list_ith(i);
+    if (!l) {
+        return nullptr;
+    }
+
+    *n     = l->data.size();
+    *other = l->other;
+    return l->data.data();
 }
 
 float * llama_get_embeddings(llama_context * ctx) {

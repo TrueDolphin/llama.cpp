@@ -18,7 +18,9 @@ extern "C" void ggml_vec_swiglu_f32(const int n, float * y, const float * x, con
 // the graphics chip's side, in sse2-gpu-layer.h; it needs a copy of its rows first, stage returns how many of the last ones it has
 extern "C" int64_t sse2gpu_layer_stage(const struct ggml_tensor * const * t, const int64_t * first, const int64_t * rows, int parts);
 extern "C" bool sse2gpu_layer_begin(const struct ggml_tensor * const * t, const int64_t * first, const int64_t * take, int count, const void * act, int64_t n, bool joined);
-extern "C" double sse2gpu_layer_finish(const float ** sums); // returns the ms it had to wait
+extern "C" double sse2gpu_layer_finish(const float ** sums); // returns the ms it had to wait, less than 0 if the chip doesn't answer
+extern "C" bool sse2gpu_layer_pair();
+extern "C" bool sse2gpu_layer_single(); // can it do a single vector?
 
 namespace sse2ffn {
 
@@ -27,7 +29,7 @@ static const int64_t PIECE = 64, LOT = 32; // rows and vectors handled at a time
 // The chip's part of one step: the last rows of up to 4 matrices with the same input, for all vectors but a single one left over.
 // Its numbers are the processor's, bit for bit, so any division gives the same result; the one measured to be the fastest is used.
 struct chip {
-    // times of the divisions tried so far, in sixteenths of what the chip may have
+    // times per vector of the divisions tried so far, in sixteenths of what the chip may have
     struct tuner {
         enum { LEVELS = 16 };
         double ms[LEVELS + 1] = {};
@@ -46,7 +48,20 @@ struct chip {
             for (int i = 1; i <= LEVELS; i++) if (n[i] > 2 && (n[best] == 0 || ms[i] < ms[best])) best = i;
         }
     };
-    enum { FFN_IN, FFN_OUT, NET_IN, NET_OUT, LOOK_IN, LOOK_OUT, STEPS };
+    // long batches come too rarely to try divisions: there both sides should simply end at the same time
+    struct balance {
+        double share = 0.8, grow = 0.15; // of what the chip may have
+        bool more = true;
+        void took(double part, double cpu, double wait) { // part: the chip's rows of all; ms
+            const bool early = wait < 0.03 * cpu; // the chip had ended before the processor
+            if (early != more) grow = std::max(0.02, grow / 2);
+            more = early;
+            if (early) share *= 1 + grow;
+            else { const double chip = part / (cpu + wait), own = (1 - part) / cpu; share *= chip / (chip + own) / part; }
+            share = std::min(1.0, std::max(0.1, share));
+        }
+    };
+    enum { FFN_IN, FFN_OUT, NET_IN, NET_OUT, LOOK_IN, LOOK_OUT, SCORES, STEPS };
     bool on = false, joined = false;
     int64_t take[4] = {}, apart[4];                   // rows of each matrix
     int count = 0;
@@ -55,6 +70,7 @@ struct chip {
     const float * sums[4];
     const char * act = nullptr;
     tuner * tune = nullptr;
+    balance * even_out = nullptr;
     int64_t t0 = 0, t1 = 0;
     int step = 0, lot = 0;                  // which step, and which class of n
     std::vector<float> spare;
@@ -64,8 +80,11 @@ struct chip {
     // otherwise all but the first matrix are one matrix there, whose last rows it computes: it is only fast with many rows at a time
     void plan(int which, int k, const ggml_tensor * const * ts, const int64_t * from, const int64_t * many, int64_t vectors, bool even) {
         static const char * env = getenv("GGML_GPU_LAYERS_MIN");
-        static const double least = env ? atof(env) : 8e6; // smaller steps aren't worth the hand-over
-        static tuner tuners[STEPS][5];
+        static const double least = env ? atof(env) : 1e6; // smaller steps aren't worth the hand-over
+        static const char * env1 = getenv("GGML_GPU_LAYERS_MIN1");
+        static const double least1 = env1 ? atof(env1) : 2e6; // for a single vector, which costs the processor more per weight
+        static tuner tuners[STEPS][3][6]; // by weight type and class of n
+        static balance balances[STEPS][3];
         on = false;
         n = vectors; nc = n % 4 == 1 ? n - 1 : split_vectors(n); count = k;
         double work = 0;
@@ -77,13 +96,17 @@ struct chip {
             if (sse2gpu_layer_stage(t + 1, first + 1, rows + 1, k - 1) < PIECE) return;
             for (int i = 0; i < k; i++) cap[i] = i ? rows[i] : 0;
         } else for (int i = 0; i < k; i++) if ((cap[i] = sse2gpu_layer_stage(t + i, first + i, rows + i, 1)) < PIECE) return;
-        if (nc < 4 || nc > 512 || work * (double) nc < least) return;
-        step = which; lot = nc <= 4 ? 0 : nc <= 8 ? 1 : nc <= 16 ? 2 : nc <= 32 ? 3 : 4;
-        tune = &tuners[step][lot];
+        if (n == 1 && sse2gpu_layer_single()) nc = 1;
+        if (n == 2 && sse2gpu_layer_pair()) nc = 2;
+        if (nc < 1 || nc > 512 || (nc == 1 ? work < least1 : work * (double) nc < least)) return;
+        step = which; lot = nc == 1 ? 4 : nc == 2 ? 5 : nc <= 4 ? 0 : nc <= 8 ? 1 : nc <= 16 ? 2 : nc <= 32 ? 3 : 6;
+        const int kind = ts[k - 1]->type == GGML_TYPE_Q4_K ? 0 : ts[k - 1]->type == GGML_TYPE_Q5_K ? 1 : 2;
+        tune = lot < 6 ? &tuners[step][kind][lot] : nullptr;
+        even_out = lot < 6 ? nullptr : &balances[step][kind];
         int64_t can = 0;
         for (int i = 0; i < k; i++) can += cap[i] / PIECE;
         if (even) { can = cap[0] / PIECE; for (int i = 1; i < k; i++) can = std::min(can, cap[i] / PIECE); }
-        const int64_t pieces = std::max<int64_t>(1, (can * tune->next() + tuner::LEVELS / 2) / tuner::LEVELS);
+        const int64_t pieces = std::max<int64_t>(1, tune ? (can * tune->next() + tuner::LEVELS / 2) / tuner::LEVELS : std::min(can, (int64_t) ((double) can * even_out->share + 0.5)));
         for (int64_t i = k - 1, left = pieces * PIECE; i >= 0; i--) { take[i] = std::min(cap[i], left); if (joined) left -= take[i]; }
         on = true;
     }
@@ -97,24 +120,28 @@ struct chip {
         t1 = ggml_time_us();
         int64_t together = 0;
         for (int i = 0; i < count; i++) { apart[i] = take[i]; together += take[i]; }
-        if (!(joined ? sse2gpu_layer_begin(t + 1, first + 1, &together, 1, act, nc, true) : sse2gpu_layer_begin(t, first, take, count, act, nc, false))) { // never seen, but then the work is done here
-            int64_t all = 0, at = 0;
-            for (int i = 0; i < count; i++) all += take[i] * nc;
-            spare.resize((size_t) all);
-            for (int i = 0; i < count; i++) {
-                if (take[i]) sse2net_mul(t[i], act, nc, spare.data() + at, take[i], first[i] + rows[i] - take[i], take[i]);
-                sums[i] = spare.data() + at; at += take[i] * nc;
-            }
+        if (!(joined ? sse2gpu_layer_begin(t + 1, first + 1, &together, 1, act, nc, true) : sse2gpu_layer_begin(t, first, take, count, act, nc, false))) {
+            instead();
             t0 = 0;
             return;
         }
         t0 = ggml_time_us();
         handed = (double) (t0 - t1) / 1e3;
     }
+    void instead() { // never seen, but then the chip's work is done here
+        int64_t all = 0, at = 0;
+        for (int i = 0; i < count; i++) all += take[i] * nc;
+        spare.resize((size_t) all);
+        for (int i = 0; i < count; i++) {
+            if (take[i]) sse2net_mul(t[i], act, nc, spare.data() + at, take[i], first[i] + rows[i] - take[i], take[i]);
+            sums[i] = spare.data() + at; at += take[i] * nc;
+        }
+    }
     void finish() {
         if (!on || !t0) return;
         const int64_t t2 = ggml_time_us();
         const double wait = sse2gpu_layer_finish(sums);
+        if (wait < 0) return instead();
         if (joined) { // the rows of all matrices are in one row
             int64_t at = 0;
             for (int i = 0; i < count; i++) at += take[i];
@@ -122,7 +149,12 @@ struct chip {
             for (int i = 0, off = 0; i < count; off += (int) take[i++]) sums[i] += off;
         }
         const int64_t t3 = ggml_time_us();
-        tune->took((double) (t3 - t1) / 1e3);
+        if (tune) tune->took((double) (t3 - t1) / 1e3 / (double) nc);
+        else {
+            double its = 0, all = 0;
+            for (int i = 0; i < count; i++) { its += (double) take[i]; all += (double) rows[i]; }
+            even_out->took(its / all, (double) (t2 - t0) / 1e3, wait);
+        }
         static const bool log = getenv("GGML_GPU_SCORE_LOG") != nullptr;
         if (log) {
             double its = 0, all = 0;
@@ -133,8 +165,8 @@ struct chip {
         if (check) verify();
     }
     void report(double part, double cpu, double wait, double fetch) {
-        static struct { int n; double sum[5]; } all[STEPS][5] = {};
-        static const char * const names[] = { "feed-forward in", "feed-forward out", "delta-net in", "delta-net out", "attention in", "attention out" };
+        static struct { int n; double sum[5]; } all[STEPS][7] = {};
+        static const char * const names[] = { "feed-forward in", "feed-forward out", "delta-net in", "delta-net out", "attention in", "attention out", "draft scoring" };
         auto & x = all[step][lot];
         const double now[5] = { part, handed, cpu, wait, fetch };
         for (int i = 0; i < 5; i++) x.sum[i] += now[i];

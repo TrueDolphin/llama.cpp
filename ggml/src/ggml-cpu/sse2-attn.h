@@ -113,8 +113,8 @@ static inline float dot(const float * x, const float * y, int64_t d) {
         const auto two = [&](int j) { return _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(x + 32 + j), _mm_loadu_ps(y + 32 + j)), _mm_mul_ps(_mm_loadu_ps(x + j), _mm_loadu_ps(y + j))); };
         const __m128 a = _mm_add_ps(_mm_add_ps(two(0), two(16)), _mm_add_ps(two(8),  two(24)));
         const __m128 b = _mm_add_ps(_mm_add_ps(two(4), two(20)), _mm_add_ps(two(12), two(28)));
-        const __m128 c = _mm_add_ps(a, b), t = _mm_hadd_ps(c, c);
-        sum += _mm_cvtss_f32(_mm_hadd_ps(t, t));
+        const __m128 c = _mm_add_ps(a, b), t = _mm_add_ps(c, _mm_shuffle_ps(c, c, 0xB1)); // 0+1 and 2+3
+        sum += _mm_cvtss_f32(_mm_add_ss(t, _mm_movehl_ps(t, t)));
     }
     return (float) sum;
 }

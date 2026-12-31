@@ -8,7 +8,11 @@
 #include <type_traits>
 #include <vector>
 
-#define SSE2R_PF(p) _mm_prefetch((const char *) (p) + 1536, _MM_HINT_T0)
+#ifndef SSE2R_HINT
+#define SSE2R_HINT _MM_HINT_NTA // past the second cache, which keeps what is needed again: vectors, sums and the kernel's code
+#endif
+static const int sse2r_ahead = 1024; // bytes; nearer and farther were slower
+#define SSE2R_PF(p) _mm_prefetch((const char *) (p) + sse2r_ahead, SSE2R_HINT)
 
 template <int R> struct sse2r_q8;
 template <> struct sse2r_q8<1> { using type = block_q8_K; };
@@ -117,9 +121,10 @@ static inline size_t sse2r_offset(const ggml_tensor * t, int64_t row) {
 // activations of nb blocks for R vectors, unpacked once per call: per 8 of the first and 8 of the second half {even, odd, even, odd}, each for two columns
 // K = 4: odd ones of the first half times 256; K = 5: plain; K = 6: all times 256
 template <int R, int K> static const __m128i * sse2r_unpack(const typename sse2r_q8<R>::type * a, int nb) {
-    static thread_local std::vector<__m128i> room;
+    struct reg { __m128i v; };
+    static thread_local std::vector<reg> room;
     if (room.size() < (size_t) nb * 64 * R) room.resize((size_t) nb * 64 * R);
-    __m128i * o = room.data();
+    __m128i * o = &room.data()->v;
     const int gs = K == 6 ? 8 : 4, is = K == 6 ? 2 : 4, half = K == 6 ? 64 : 32;
     const __m128i top = _mm_set1_epi16((short) 0xFF00);
     for (int l = 0; l < nb; l++) for (int g = 0; g < gs; g++) for (int i = 0; i < is; i++) for (int m = 0; m < R; m++) {
@@ -132,7 +137,7 @@ template <int R, int K> static const __m128i * sse2r_unpack(const typename sse2r
             o[1] = K == 6 || (K == 4 && h == 0) ? _mm_and_si128(x, top) : _mm_srai_epi16(x, 8);
         }
     }
-    return room.data();
+    return &room.data()->v;
 }
 
 // scales (low 8 bytes) and mins (high 8 bytes) of one sub-block
@@ -146,7 +151,10 @@ static inline __m128i sse2r_scales(const uint8_t * p) {
 
 #define SSE2R_MAC(acc, op, act, w) do { __m128i t_ = op(_mm_load_si128(act), w); SSE2R_KEEP(t_); acc = _mm_add_epi16(acc, t_); SSE2R_KEEP(acc); } while (0)
 
-template <int R, typename B>
+static thread_local int sse2r_real = 4; // how many vectors of the next group of four are wanted: 2 to 4
+
+// MV: the vectors of a group of R that are wanted, the others are padding
+template <int R, int MV, typename B>
 static void sse2r_q45(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     using A = typename sse2r_q8<R>::type;
     constexpr bool four = std::is_same<B, block_q4_Kx8>::value;
@@ -157,7 +165,7 @@ static void sse2r_q45(int n, float * GGML_RESTRICT s, size_t bs, const void * GG
         for (int x = 0; x < nc / 8; x++) {
             const B * b = (const B *) vx + x * nb;
             __m128 sumf[R][2], summ[R][2];
-            for (int m = 0; m < R; m++) sumf[m][0] = sumf[m][1] = summ[m][0] = summ[m][1] = _mm_setzero_ps();
+            for (int m = 0; m < MV; m++) sumf[m][0] = sumf[m][1] = summ[m][0] = summ[m][1] = _mm_setzero_ps();
             for (int l = 0; l < nb; l++) {
                 __m128i sc[8][4], mins[4][2], isum[R][4];
                 for (int sb = 0; sb < 8; sb += 2) {
@@ -168,12 +176,12 @@ static void sse2r_q45(int n, float * GGML_RESTRICT s, size_t bs, const void * GG
                     mins[sb / 2][0] = _mm_unpacklo_epi16(mu, mv);
                     mins[sb / 2][1] = _mm_unpackhi_epi16(mu, mv);
                 }
-                for (int m = 0; m < R; m++) for (int p = 0; p < 4; p++) isum[m][p] = _mm_setzero_si128();
+                for (int m = 0; m < MV; m++) for (int p = 0; p < 4; p++) isum[m][p] = _mm_setzero_si128();
                 for (int g = 0; g < 4; g++) {
                     const __m128i * e = act + (l * 4 + g) * 16 * R;
                     for (int p = 0; p < 4; p++) {
                         __m128i low[R], high[R];
-                        for (int m = 0; m < R; m++) low[m] = high[m] = _mm_setzero_si128();
+                        for (int m = 0; m < MV; m++) low[m] = high[m] = _mm_setzero_si128();
                         #pragma GCC unroll 4
                         for (int i = 0; i < 4; i++) {
                             const int k = 4 * g + i;
@@ -194,7 +202,7 @@ static void sse2r_q45(int n, float * GGML_RESTRICT s, size_t bs, const void * GG
                             }
                             SSE2R_KEEP(le); SSE2R_KEEP(lo); SSE2R_KEEP(he); SSE2R_KEEP(ho);
                             #pragma GCC unroll 4
-                            for (int m = 0; m < R; m++) {
+                            for (int m = 0; m < MV; m++) {
                                 const __m128i * q = e + (i * R + m) * 4;
                                 SSE2R_MAC(low[m], _mm_mullo_epi16, q, le);
                                 if constexpr (four) SSE2R_MAC(low[m], _mm_mulhi_epi16, q + 1, lo); else SSE2R_MAC(low[m], _mm_mullo_epi16, q + 1, lo);
@@ -203,14 +211,14 @@ static void sse2r_q45(int n, float * GGML_RESTRICT s, size_t bs, const void * GG
                             }
                         }
                         #pragma GCC unroll 4
-                        for (int m = 0; m < R; m++) {
+                        for (int m = 0; m < MV; m++) {
                             isum[m][p] = _mm_add_epi32(isum[m][p], _mm_add_epi32(_mm_madd_epi16(low[m], sc[2 * g][p]), _mm_madd_epi16(high[m], sc[2 * g + 1][p])));
                         }
                     }
                 }
                 const __m128 d0 = sse2r_fp16x4(b[l].d), d1 = sse2r_fp16x4(b[l].d + 4);
                 const __m128 n0 = sse2r_fp16x4(b[l].dmin), n1 = sse2r_fp16x4(b[l].dmin + 4);
-                for (int m = 0; m < R; m++) {
+                for (int m = 0; m < MV; m++) {
                     __m128i imlo = _mm_setzero_si128(), imhi = _mm_setzero_si128();
                     for (int sb = 0; sb < 8; sb += 2) {
                         const __m128i v = _mm_set1_epi32((int) ((uint32_t) (uint16_t) sse2r_bsum(a[l], sb, m) | (uint32_t) sse2r_bsum(a[l], sb + 1, m) << 16));
@@ -224,7 +232,7 @@ static void sse2r_q45(int n, float * GGML_RESTRICT s, size_t bs, const void * GG
                     summ[m][1] = _mm_add_ps(summ[m][1], _mm_mul_ps(_mm_cvtepi32_ps(imhi), _mm_mul_ps(n1, ad)));
                 }
             }
-            for (int m = 0; m < R; m++) {
+            for (int m = 0; m < MV; m++) {
                 float * out = s + (y * R + m) * bs + x * 8;
                 _mm_storeu_ps(out, _mm_sub_ps(sumf[m][0], summ[m][0]));
                 _mm_storeu_ps(out + 4, _mm_sub_ps(sumf[m][1], summ[m][1]));
@@ -233,7 +241,7 @@ static void sse2r_q45(int n, float * GGML_RESTRICT s, size_t bs, const void * GG
     }
 }
 
-template <int R>
+template <int R, int MV>
 static void sse2r_q6(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     using A = typename sse2r_q8<R>::type;
     const int nb = n / QK_K, ny = R == 1 ? 1 : nr / R;
@@ -243,10 +251,10 @@ static void sse2r_q6(int n, float * GGML_RESTRICT s, size_t bs, const void * GGM
         for (int x = 0; x < nc / 8; x++) {
             const sse2r_q6x8 * b = (const sse2r_q6x8 *) vx + x * nb;
             __m128 sumf[R][2];
-            for (int m = 0; m < R; m++) sumf[m][0] = sumf[m][1] = _mm_setzero_ps();
+            for (int m = 0; m < MV; m++) sumf[m][0] = sumf[m][1] = _mm_setzero_ps();
             for (int l = 0; l < nb; l++) {
                 __m128i isum[R][4];
-                for (int m = 0; m < R; m++) for (int p = 0; p < 4; p++) isum[m][p] = _mm_setzero_si128();
+                for (int m = 0; m < MV; m++) for (int p = 0; p < 4; p++) isum[m][p] = _mm_setzero_si128();
                 for (int g = 0; g < 8; g++) {
                     const int8_t * cs = b[l].scales + 8 * (8 * (g / 4) + g % 4);
                     const __m128i sl = _mm_loadl_epi64((const __m128i *) cs), sh = _mm_loadl_epi64((const __m128i *) (cs + 32));
@@ -256,7 +264,7 @@ static void sse2r_q6(int n, float * GGML_RESTRICT s, size_t bs, const void * GGM
                     const __m128i * e = act + (l * 8 + g) * 8 * R;
                     for (int p = 0; p < 4; p++) {
                         __m128i low[R], high[R];
-                        for (int m = 0; m < R; m++) low[m] = high[m] = _mm_setzero_si128();
+                        for (int m = 0; m < MV; m++) low[m] = high[m] = _mm_setzero_si128();
                         #pragma GCC unroll 2
                         for (int i = 0; i < 2; i++) {
                             const int k = 2 * g + i;
@@ -268,7 +276,7 @@ static void sse2r_q6(int n, float * GGML_RESTRICT s, size_t bs, const void * GGM
                             le = _mm_slli_epi16(le, 8); he = _mm_slli_epi16(he, 8);
                             SSE2R_KEEP(le); SSE2R_KEEP(lo); SSE2R_KEEP(he); SSE2R_KEEP(ho);
                             #pragma GCC unroll 4
-                            for (int m = 0; m < R; m++) {
+                            for (int m = 0; m < MV; m++) {
                                 const __m128i * q = e + (i * R + m) * 4;
                                 SSE2R_MAC(low[m], _mm_mulhi_epi16, q, le);
                                 SSE2R_MAC(low[m], _mm_mulhi_epi16, q + 1, lo);
@@ -277,17 +285,17 @@ static void sse2r_q6(int n, float * GGML_RESTRICT s, size_t bs, const void * GGM
                             }
                         }
                         #pragma GCC unroll 4
-                        for (int m = 0; m < R; m++) isum[m][p] = _mm_add_epi32(isum[m][p], _mm_add_epi32(_mm_madd_epi16(low[m], scl[p]), _mm_madd_epi16(high[m], sch[p])));
+                        for (int m = 0; m < MV; m++) isum[m][p] = _mm_add_epi32(isum[m][p], _mm_add_epi32(_mm_madd_epi16(low[m], scl[p]), _mm_madd_epi16(high[m], sch[p])));
                     }
                 }
                 const __m128 d0 = sse2r_fp16x4(b[l].d), d1 = sse2r_fp16x4(b[l].d + 4);
-                for (int m = 0; m < R; m++) {
+                for (int m = 0; m < MV; m++) {
                     const __m128 ad = _mm_set1_ps(sse2r_d(a[l], m));
                     sumf[m][0] = _mm_add_ps(sumf[m][0], _mm_mul_ps(sse2r_cols(isum[m][0], isum[m][1]), _mm_mul_ps(d0, ad)));
                     sumf[m][1] = _mm_add_ps(sumf[m][1], _mm_mul_ps(sse2r_cols(isum[m][2], isum[m][3]), _mm_mul_ps(d1, ad)));
                 }
             }
-            for (int m = 0; m < R; m++) {
+            for (int m = 0; m < MV; m++) {
                 float * out = s + (y * R + m) * bs + x * 8;
                 _mm_storeu_ps(out, sumf[m][0]);
                 _mm_storeu_ps(out + 4, sumf[m][1]);

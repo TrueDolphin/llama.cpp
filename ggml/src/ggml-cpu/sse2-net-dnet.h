@@ -13,6 +13,7 @@ struct step { // one input of a layer
     bool keep;
     std::vector<char> act;
     std::vector<float> gb; // gates then betas, [n][heads] each
+    bool raw = false;      // only the sums behind them so far, [n][2 * heads]
 };
 
 struct dnet {
@@ -49,6 +50,18 @@ static struct {
 static trace TN = { "delta-net layer", { "input, gates", "send", "q k v z", "heads", "output", "wait for helpers", "add up" } };
 
 static void empty_log(dnet & d) { d.logged = 0; d.tokens = 0; }
+
+// forget everything, here
+static void dnet_empty(dnet & d) {
+    memset(d.l.s, 0, (size_t) (d.l.wide() * d.l.dim) * sizeof(float));
+    memset(d.l.hist, 0, (size_t) (d.l.times() * 3 * d.l.wide()) * sizeof(float));
+    if (d.l.pend) {
+        memset(d.l.pk,  0, (size_t) (d.l.pend * d.l.wide()) * sizeof(float));
+        memset(d.l.pv,  0, (size_t) (d.l.pend * d.l.wide()) * sizeof(float));
+        memset(d.l.pgb, 0, (size_t) (2 * d.l.pend * d.l.all) * sizeof(float));
+    }
+    empty_log(d);
+}
 
 static int64_t dnet_first(const dnet & d, size_t part) { return (int64_t) part * d.each; }
 
@@ -141,7 +154,17 @@ static void dnet_job(dnet & d, sse2dnet::job & j, size_t part, const step & s, b
     j.beta = j.gate + s.n * d.l.all;
     j.sum  = N.part[part].data();
     j.chips = part == S.helpers;
+    j.parts.box = nullptr;
     j.prepare();
+}
+
+// the gates and betas of a step that only has the sums behind them
+static void dnet_settle(const dnet & d, step & s) {
+    if (!s.raw) return;
+    const std::vector<float> sums(s.gb);
+    const int64_t H = d.l.all;
+    for (int64_t v = 0; v < s.n; v++) d.gates.finish(sums.data() + v * 2 * H, 0, H, s.gb.data() + v * H, s.gb.data() + (s.n + v) * H);
+    s.raw = false;
 }
 
 // the helpers' heads computed here, by all threads: the inputs in the log, then (now) the present one, whose sums are kept
@@ -150,6 +173,7 @@ static void dnet_replay(dnet & d, int ith, bool now, const Barrier & barrier) {
     const size_t steps = d.logged + now;
     for (size_t i = 0; i < S.helpers; i++) for (size_t k = 0; k < steps; k++) {
         const bool last = k == d.logged;
+        if (ith == 0 && !last) dnet_settle(d, d.log[k]);
         if (ith == 0) dnet_job(d, N.other, i, last ? N.now : d.log[k], last);
         barrier();
         N.other.round1(ith, barrier);
@@ -175,13 +199,19 @@ static void dnet_release(const ggml_tensor * s) {
 
 static void dnet_mark(ggml_tensor *, int, int, void *) { GGML_ABORT("the CPU backend runs this op itself"); }
 
-static ggml_tensor * dnet_build(ggml_context * ctx, const ggml_split_dnet_layer * a, ggml_tensor * x, ggml_tensor * gate, ggml_tensor * beta, ggml_tensor * n_rep, bool clear) {
+// this layer, or null if it can't be shared as a whole; cols: numbers of its input
+static dnet * dnet_find(const ggml_split_dnet_layer * a, int64_t cols) {
     static const int mode = (int) env("GGML_SPLIT_GDN", 1);
     const ggml_tensor * z_in = a->z ? a->z : a->qkv;
     if (mode == 0 || !a->qkv->data || !z_in->data || !a->out->data || !a->s->data) return nullptr;
     const auto in = S.map.find(a->qkv->data), z = S.map.find(z_in->data), out = S.map.find(a->out->data);
     const bool held = in != S.map.end() && z != S.map.end() && out != S.map.end() && in->second.whole && z->second.whole && out->second.whole;
-    if (!held && (mode != 2 || S.tried)) return nullptr;
+    if (!held && (mode != 2 || S.tried)) {
+        static bool said = false;
+        if (!said && S.helpers > 0) not_whole("delta-net", "the helpers don't hold their matrices in blocks of 256 columns: too small, or this many machines need a larger GGML_SPLIT_OWN_GDN");
+        said = said || S.helpers > 0;
+        return nullptr;
+    }
     const int64_t wide = a->out->ne[0], heads = a->n_head, dim = wide / heads, taps = a->conv->ne[0], pend = a->pk ? a->pk->ne[0] / wide : 0;
     const char * why = nullptr;
     if (a->s->ne[1] != 1 || a->r->ne[1] != 1) why = "there is more than one sequence";
@@ -189,6 +219,7 @@ static ggml_tensor * dnet_build(ggml_context * ctx, const ggml_split_dnet_layer 
              a->r->ne[0] != 3 * wide * (taps - 1 + pend) || a->out->ne[1] % sse2ffn::PIECE || (held && (in->second.each[0] != out->second.each[0] || z->second.each[0] != out->second.each[0]))) why = "of its shape";
     else if (a->conv->type != GGML_TYPE_F32 || a->norm->type != GGML_TYPE_F32 || a->s->type != GGML_TYPE_F32 || a->r->type != GGML_TYPE_F32 ||
              (pend && (a->pk->type != GGML_TYPE_F32 || a->pv->type != GGML_TYPE_F32 || a->pgb->type != GGML_TYPE_F32))) why = "of its number types";
+    if (!why && !held && !(packed(a->qkv) && packed(z_in) && packed(a->out))) why = "of the types of its matrices";
     dnet * d = nullptr;
     for (auto & k : N.all) if (k->in->data == a->qkv->data) d = k.get();
     if (!why && d && d->l.s && d->l.s != a->s->data) why = "another context uses the helpers";
@@ -210,7 +241,7 @@ static ggml_tensor * dnet_build(ggml_context * ctx, const ggml_split_dnet_layer 
         d->l.in = d->in; d->l.z = d->z; d->l.ker = d->ker.data(); d->l.norm = (const float *) a->norm->data;
         d->l.all = heads; d->l.dim = dim; d->l.taps = taps; d->l.eps = a->eps;
         static const bool inside = env("GGML_SPLIT_GATES", 1) != 0;
-        d->own_gates = inside && a->alpha && a->alpha->ne[1] == heads && a->alpha->ne[0] == x->ne[0] && d->gates.set(a->alpha, a->beta, a->dt, a->a);
+        d->own_gates = inside && a->alpha && a->alpha->ne[1] == heads && a->alpha->ne[0] == cols && d->gates.set(a->alpha, a->beta, a->dt, a->a);
     }
     if (!d->l.s) {
         if (d->l.pend != pend) d->told = false;
@@ -219,6 +250,12 @@ static ggml_tensor * dnet_build(ggml_context * ctx, const ggml_split_dnet_layer 
         d->l.s = (float *) a->s->data; d->l.hist = (float *) a->r->data;
         if (pend) { d->l.pk = (float *) a->pk->data; d->l.pv = (float *) a->pv->data; d->l.pgb = (float *) a->pgb->data; }
     }
+    return d;
+}
+
+static ggml_tensor * dnet_build(ggml_context * ctx, const ggml_split_dnet_layer * a, ggml_tensor * x, ggml_tensor * gate, ggml_tensor * beta, ggml_tensor * n_rep, bool clear) {
+    dnet * d = dnet_find(a, x->ne[0]);
+    if (!d) return nullptr;
     use * u = nullptr;
     for (auto & k : N.uses) if (k->d == d && k->clear == clear) u = k.get();
     if (!u) N.uses.emplace_back(u = new use { d, clear });
@@ -229,17 +266,23 @@ static ggml_tensor * dnet_build(ggml_context * ctx, const ggml_split_dnet_layer 
     return ggml_custom_4d(ctx, GGML_TYPE_F32, a->out->ne[1], x->ne[1], 1, 1, args, count, dnet_mark, GGML_N_TASKS_MAX, u);
 }
 
-// thread 0: bring the helpers' state up to date if need be, then the input to each of them
-static void dnet_send(dnet & d, bool clear) {
-    if (!S.synced) { sync(); if (S.off) return; }
-    if (S.pending) { drain(); if (S.off) return; }
+// thread 0: bring the helpers' state up to date if need be
+static void dnet_ready(dnet & d, bool clear) {
     static const int64_t most = (int64_t) env("GGML_SPLIT_KEEP", 256);
     if (!d.told) { dnet_tell(d); if (S.off) return; }
     if (clear) { d.theirs = true; empty_log(d); }
     else if (!d.theirs) dnet_push(d);
     else if (d.tokens >= most) dnet_pull(d);
+}
+
+// thread 0: the same, then the input to each of them
+static void dnet_send(dnet & d, bool clear) {
+    if (!S.synced) { sync(); if (S.off) return; }
+    if (S.pending) { drain(); if (S.off) return; }
+    dnet_ready(d, clear);
     if (S.off) return;
     const step & s = N.now;
+    for (auto & p : S.peers) split_window(p.fd, s.n);
     const size_t vec = (size_t) (d.in->ne[0] / QK_K) * sizeof(block_q8_K), bytes = (size_t) split_vectors(s.n) * vec, group = (size_t) split_dnet_group(s.n, s.keep) * vec;
     split_msg m = {};
     m.magic = SPLIT_MAGIC; m.kind = SPLIT_DNET; m.type = !S.exact; m.id = d.id; m.n = (uint32_t) s.n; m.first = (uint32_t) s.n_rep; m.top = (s.keep ? 1 : 0) | (clear ? 2 : 0);
@@ -285,7 +328,7 @@ static void dnet_finish(dnet & d) {
     }
     if (d.log.size() == d.logged) d.log.emplace_back();
     step & to = d.log[d.logged++];
-    to.n = s.n; to.n_rep = s.n_rep; to.keep = s.keep;
+    to.n = s.n; to.n_rep = s.n_rep; to.keep = s.keep; to.raw = false;
     to.act.assign(s.act.begin(), s.act.end());
     to.gb.assign(s.gb.begin(), s.gb.end());
     d.tokens += s.n;
@@ -305,9 +348,12 @@ static void dnet_compare(dnet & d) {
 }
 
 } // namespace sse2net
+#include "sse2-net-mesh.h"
 
+extern "C" const struct ggml_split_dnet * sse2dnet_api(void); // for ggml-cpu.cpp
+extern "C" bool sse2dnet_compute(const struct ggml_compute_params * params, struct ggml_tensor * dst); // for ggml-cpu.c
 extern "C" const struct ggml_split_dnet * sse2dnet_api(void) {
-    static const ggml_split_dnet api = { sse2net::dnet_build, sse2net::dnet_fetch, sse2net::dnet_changed, sse2net::dnet_release, sse2net::attn_build, sse2net::attn_changed, sse2net::attn_release };
+    static const ggml_split_dnet api = { sse2net::dnet_build, sse2net::dnet_fetch, sse2net::dnet_changed, sse2net::dnet_release, sse2net::attn_build, sse2net::attn_changed, sse2net::attn_release, sse2net::mesh_build };
     return &api;
 }
 
@@ -317,6 +363,7 @@ extern "C" bool sse2dnet_compute(const struct ggml_compute_params * params, stru
     ggml_custom_op_params op;
     memcpy(&op, dst->op_params, sizeof(op));
     if (op.fun == attn_mark) return attn_compute(params, dst, *(attn *) op.userdata);
+    if (op.fun == mesh_mark) return mesh_compute(params, dst, *(const mesh_use *) op.userdata);
     if (op.fun != dnet_mark) return false;
     const use & u = *(const use *) op.userdata;
     dnet & d = *u.d;
@@ -347,16 +394,7 @@ extern "C" bool sse2dnet_compute(const struct ggml_compute_params * params, stru
         N.x8_scale.resize((size_t) params->nth * blocks);
         N.next.store(0, std::memory_order_relaxed);
         GGML_ASSERT(s.n_rep >= 0 && s.n_rep <= d.l.pend);
-        if (u.clear) {
-            memset(d.l.s, 0, (size_t) (d.l.wide() * d.l.dim) * sizeof(float));
-            memset(d.l.hist, 0, (size_t) (d.l.times() * 3 * d.l.wide()) * sizeof(float));
-            if (d.l.pend) {
-                memset(d.l.pk,  0, (size_t) (d.l.pend * d.l.wide()) * sizeof(float));
-                memset(d.l.pv,  0, (size_t) (d.l.pend * d.l.wide()) * sizeof(float));
-                memset(d.l.pgb, 0, (size_t) (2 * d.l.pend * H) * sizeof(float));
-            }
-            empty_log(d);
-        }
+        if (u.clear) dnet_empty(d);
         N.here = N.check = false;
         dnet_job(d, N.job, S.helpers, s, true);
     }

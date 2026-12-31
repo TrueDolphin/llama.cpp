@@ -1,5 +1,7 @@
 // Wire format shared by sse2-net.h (main machine) and split-helper.cpp. Little-endian, both ends x86.
 #pragma once
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -9,10 +11,10 @@
 #include <cstdint>
 #include <cstdlib>
 
-static const uint32_t SPLIT_MAGIC = 0x39545053; // "SPT9"
+static const uint32_t SPLIT_MAGIC = 0x42545053; // "SPTB"
 
 enum { SPLIT_LOAD = 1, SPLIT_SYNC = 2, SPLIT_RUN = 3, SPLIT_FFN = 4, SPLIT_DNET_SET = 5, SPLIT_DNET = 6, SPLIT_DNET_GET = 7, SPLIT_DNET_PUT = 8,
-       SPLIT_ATTN_SET = 9, SPLIT_ATTN = 10, SPLIT_ATTN_PUT = 11 };
+       SPLIT_ATTN_SET = 9, SPLIT_ATTN = 10, SPLIT_ATTN_PUT = 11, SPLIT_MESH_SET = 12, SPLIT_MESH_HELLO = 13, SPLIT_MESH = 14 };
 
 // every message from main starts with this; LOAD is followed by the raw rows, RUN by the quantised activations
 struct split_msg {
@@ -25,6 +27,16 @@ struct split_msg {
 // ATTN_SET: attention layer id, followed by split_attn and the weights of the q and k norms
 // ATTN: input n for layer id, count numbers of its plan (sse2-attn.h), then activations; the reply has the sums, then the keys and values asked for, group by group
 // ATTN_PUT: n cells for layer id: their numbers, then keys and values of key heads first to first+count in 16 bits
+// MESH_SET: what a helper needs for passes through all layers in which the machines exchange directly (sse2-mesh.h): id = its part, n = parts, count = layers, ncols = width of the input,
+//   top = heads of a delta-net layer, first = which set of layers, rows = a number the helpers show each other (0 = they are connected already); then the address of every helper, split_mesh_ends,
+//   its norm's weights if there is an output matrix, then per layer a split_mesh_layer, both norms' weights and for delta-net its gates. The reply has n = parts if it is connected to all others
+// MESH_HELLO: the first message from one helper to another: id = its part, rows = that number
+// MESH: a pass for n tokens through set id: first and top as for DNET, count numbers of the plan as for ATTN, first2 = 1 if only the count2 wanted tokens go through the last feed-forward block;
+//   then the plan, the wanted tokens, and this helper's rows of the input, or for a set with an input matrix all of that one's quantised input.
+//   The reply is its rows of the result, without a head, and with an output matrix a split_hit for each of its best rows
+struct split_address { uint32_t ip, port; }; // in network byte order
+struct split_mesh_layer { uint32_t linear, id, up, gate, down; float eps; };
+struct split_mesh_ends { uint32_t input, output, top; float eps; uint32_t in_low, in_each, out_low, out_each; }; // matrices + 1, or 0; helper i holds rows from i * low and computes `each` from i * each
 struct split_attn {
     uint32_t q, k, v, out;                      // matrices
     int32_t first, heads, all, kv_all, dim, cells; // this helper's heads of all, key heads, numbers per head, room for tokens
@@ -34,6 +46,10 @@ struct split_attn {
 };
 struct split_head { uint32_t n; float ms; };       // starts each reply: entries that follow (SYNC: matrices held)
 struct split_hit  { uint32_t row; float score; };  // one entry of a top-only reply
+// a row of scores may hold just the real ones, in order of their rows: this head, then `count` entries; no score has the bits of `magic`
+struct split_list { uint32_t magic[2]; uint32_t count; float other; };
+static const uint32_t SPLIT_LIST[2] = { 0x7fa0f5e1u, 0xffb1c3d7u };
+static const int SPLIT_LIST_OK = 0x4c495354; // in the last parameter of a tensor whose only reader knows such rows
 // FFN, DNET, ATTN with type = 1: the sums come in 16 bits, 64 rows at a time, each time for all vectors of the group; type = 0: in 32 bits
 struct split_short { float scale; int16_t x[64]; };
 
@@ -53,6 +69,26 @@ static inline bool split_buffers(int fd) {
     if (bytes <= 0) return true;
     const bool out = setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &bytes, sizeof(bytes)) == 0;
     return setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &bytes, sizeof(bytes)) == 0 && out;
+}
+
+// a program that waits for this socket asks the network card itself for so many microseconds instead of waiting for its interrupt; needs CAP_NET_ADMIN, 0 = off
+// GGML_SPLIT_BUSY sets it on either side
+static inline void split_busy(int fd) {
+    const char * v = getenv("GGML_SPLIT_BUSY");
+    const int us = v ? atoi(v) : 0, budget = 8, yes = 1;
+    if (us <= 0) return;
+    if (setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &us, sizeof(us)) != 0) perror("split: asking the network card directly");
+#ifdef SO_PREFER_BUSY_POLL
+    if (getenv("GGML_SPLIT_PREFER")) { setsockopt(fd, SOL_SOCKET, SO_PREFER_BUSY_POLL, &yes, sizeof(yes)); setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL_BUDGET, &budget, sizeof(budget)); }
+#endif
+    (void) budget; (void) yes;
+}
+
+// While nobody reads, Linux acknowledges at once only if the window it offers stays the same; a window as large as the buffer shrinks with every packet,
+// so long answers would crawl in until this machine has finished its own part. Before every batch: Linux forgets it when the size of the packets changes
+static inline void split_window(int fd, int64_t n) {
+    static const int bytes = (getenv("GGML_SPLIT_WINDOW") ? atoi(getenv("GGML_SPLIT_WINDOW")) : 128) * 1024; // KB, 0 = leave it to Linux
+    if (n > 4 && bytes > 0) setsockopt(fd, IPPROTO_TCP, TCP_WINDOW_CLAMP, &bytes, sizeof(bytes));
 }
 
 // k bytes of the buffers in v are done
@@ -94,7 +130,7 @@ static inline bool split_send_all(int fd, iovec * v, int count, char * in = null
 }
 
 static inline bool split_send2(int fd, const void * a, size_t an, const void * b, size_t bn, char * in = nullptr, size_t * have = nullptr, size_t need = 0) {
-    iovec v[2] = { { (void *) a, an }, { (void *) b, bn } };
+    iovec v[2] = { { const_cast<void *>(a), an }, { const_cast<void *>(b), bn } };
     return split_send_all(fd, v, 2, in, have, need);
 }
 

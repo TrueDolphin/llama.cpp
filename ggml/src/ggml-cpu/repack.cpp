@@ -968,7 +968,7 @@ void ggml_gemv_q4_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 
 void ggml_gemv_q4_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(SSE2_REPACK)
-    sse2r_q45<1, block_q4_Kx8>(n, s, bs, vx, vy, nr, nc);
+    sse2r_q45<1, 1, block_q4_Kx8>(n, s, bs, vx, vy, nr, nc);
     return;
 #endif
     const int qk = QK_K;
@@ -1123,7 +1123,7 @@ void ggml_gemv_q5_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 
 void ggml_gemv_q5_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(SSE2_REPACK)
-    sse2r_q45<1, sse2r_q5x8>(n, s, bs, vx, vy, nr, nc);
+    sse2r_q45<1, 1, sse2r_q5x8>(n, s, bs, vx, vy, nr, nc);
     return;
 #endif
     ggml_gemv_q5_K_NxM_q8_K_generic_impl<8, 8>(n, s, bs, vx, vy, nr, nc);
@@ -1136,7 +1136,7 @@ void ggml_gemv_q6_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 
 void ggml_gemv_q6_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(SSE2_REPACK)
-    sse2r_q6<1>(n, s, bs, vx, vy, nr, nc);
+    sse2r_q6<1, 1>(n, s, bs, vx, vy, nr, nc);
     return;
 #endif
     ggml_gemv_q6_K_NxM_q8_K_generic_impl<8, 8>(n, s, bs, vx, vy, nr, nc);
@@ -2054,7 +2054,9 @@ void ggml_gemm_q4_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 
 void ggml_gemm_q4_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(SSE2_REPACK)
-    sse2r_q45<4, block_q4_Kx8>(n, s, bs, vx, vy, nr, nc);
+    if (sse2r_real == 2) sse2r_q45<4, 2, block_q4_Kx8>(n, s, bs, vx, vy, nr, nc);
+    else if (sse2r_real == 3) sse2r_q45<4, 3, block_q4_Kx8>(n, s, bs, vx, vy, nr, nc);
+    else sse2r_q45<4, 4, block_q4_Kx8>(n, s, bs, vx, vy, nr, nc);
     return;
 #endif
     const int qk = QK_K;
@@ -2233,7 +2235,9 @@ void ggml_gemm_q5_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 
 void ggml_gemm_q5_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(SSE2_REPACK)
-    sse2r_q45<4, sse2r_q5x8>(n, s, bs, vx, vy, nr, nc);
+    if (sse2r_real == 2) sse2r_q45<4, 2, sse2r_q5x8>(n, s, bs, vx, vy, nr, nc);
+    else if (sse2r_real == 3) sse2r_q45<4, 3, sse2r_q5x8>(n, s, bs, vx, vy, nr, nc);
+    else sse2r_q45<4, 4, sse2r_q5x8>(n, s, bs, vx, vy, nr, nc);
     return;
 #endif
     ggml_gemm_q5_K_NxM_q8_K_generic_impl<8, 8>(n, s, bs, vx, vy, nr, nc);
@@ -2245,7 +2249,9 @@ void ggml_gemm_q6_K_8x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 
 void ggml_gemm_q6_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(SSE2_REPACK)
-    sse2r_q6<4>(n, s, bs, vx, vy, nr, nc);
+    if (sse2r_real == 2) sse2r_q6<4, 2>(n, s, bs, vx, vy, nr, nc);
+    else if (sse2r_real == 3) sse2r_q6<4, 3>(n, s, bs, vx, vy, nr, nc);
+    else sse2r_q6<4, 4>(n, s, bs, vx, vy, nr, nc);
     return;
 #endif
    ggml_gemm_q6_K_NxM_q8_K_generic_impl<8, 8>(n, s, bs, vx, vy, nr, nc);
@@ -4650,6 +4656,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
         if (tail == 1) {
             gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>((int) t->ne[0], out + full * stride, (size_t) t->ne[1], w, a + full * row, 1, (int) count);
+#if defined(SSE2_REPACK)
+        } else if (tail && NB_COLS == 8 && INTER_SIZE == 8 && (std::is_same<BLOC_TYPE, block_q4_K>::value || std::is_same<BLOC_TYPE, block_q5_K>::value || std::is_same<BLOC_TYPE, block_q6_K>::value)) {
+            sse2r_real = (int) tail;
+            gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>((int) t->ne[0], out + full * stride, (size_t) stride, w, a + full * row, 4, (int) count);
+            sse2r_real = 4;
+#endif
         } else if (tail) { // 2 or 3 vectors go through the 4-vector routine; the padding's results are dropped
             static thread_local std::vector<float> tmp;
             tmp.resize((size_t) (4 * count));
@@ -4808,15 +4820,34 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
         if (ith == 0) {
             sse2net::rows = 0;
+            sse2net::skim = nullptr;
             sse2g::rows = 0;
             if (ne12 == 1) {
                 sse2net::begin(src0, wdata, ne11);
-                sse2g::begin(src0, wdata, ggml_nrows(src0) - sse2net::rows, ne11);
+                if (!sse2net::skim) sse2g::begin(src0, wdata, ggml_nrows(src0) - sse2net::rows, ne11);
             }
         }
         ggml_barrier(params->threadpool);
         net_rows = sse2net::rows;
         gpu_rows = sse2g::rows;
+        if (void * skim = sse2net::skim) { // only the best of these rows get a score, like those of the other machines
+            float * own = (float *) dst->data + net_rows;
+            ggml_barrier(params->threadpool);
+            sse2skim_scan(skim, ith == 0);
+            ggml_barrier(params->threadpool);
+            sse2skim_choose(skim);
+            ggml_barrier(params->threadpool);
+            sse2skim_rescore(skim);
+            ggml_barrier(params->threadpool);
+            const bool lists = sse2net::lists_ok(dst);
+            if (!lists) sse2skim_spread(skim, own, (int64_t) (nb1 / nb0), sse2net::UNSENT);
+            ggml_barrier(params->threadpool);
+            if (ith == 0) {
+                sse2skim_verify(skim, wdata);
+                sse2net::finish((float *) dst->data, (int64_t) (nb1 / nb0), lists);
+            }
+            return;
+        }
 #endif
 
         // 4x chunks per thread
@@ -5045,7 +5076,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 };
 
 }  // namespace ggml::cpu::repack
-
+extern "C" bool sse2net_mul(const struct ggml_tensor * t, const void * act, int64_t n, float * out, int64_t stride, int64_t first, int64_t count); // the sse2 headers are not included on every processor
 extern "C" bool sse2net_mul(const struct ggml_tensor * t, const void * act, int64_t n, float * out, int64_t stride, int64_t first, int64_t count) {
     auto traits = (ggml::cpu::repack::tensor_traits_base *) t->extra;
     if (!traits) {
@@ -5053,10 +5084,6 @@ extern "C" bool sse2net_mul(const struct ggml_tensor * t, const void * act, int6
     }
     traits->part(t, act, n, out, stride, first, count);
     return true;
-}
-
-extern "C" bool sse2net_gemv(const struct ggml_tensor * t, const void * act, float * out, int64_t first, int64_t count) {
-    return sse2net_mul(t, act, 1, out, count, first, count);
 }
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {

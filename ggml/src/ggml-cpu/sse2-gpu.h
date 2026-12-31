@@ -29,13 +29,14 @@ static int64_t rows = 0; // trailing rows of the current multiplication done by 
 static struct {
     const void * matrix = nullptr; // repacked data of the table that was copied
     int64_t nrow = 0, cap = 0, pool = 0;
-    double  split[2] = {}; // rows the chip gets, for one vector and for several
+    double  split[3] = {}; // rows the chip gets, for one vector, for several and for two
     int64_t n = 0, room = 0; // vectors of this call; floats the output buffer holds
     bool    fresh = false, failed = false; // fresh = copied but not yet uploaded
     std::vector<uint8_t> w, s;
-    std::vector<float>   d, tmp;
-    unsigned buf[3] = {}, tex[3] = {}, prog[2] = {}, ubo[MAXN / 4] = {}, out = 0;
-    bool    four = false; // the four-vector shader works here
+    std::vector<uint32_t> d;
+    std::vector<float>   tmp;
+    unsigned ubo[MAXN / 4] = {}, out = 0;
+    bool    direct = false; // the current job went straight to the kernel
     void * dpy = nullptr, * ctx = nullptr;
     const struct ggml_tensor * t = nullptr;
     const void * act = nullptr;
@@ -44,18 +45,28 @@ static struct {
 
 static inline int envi(const char * name) { const char * v = getenv(name); return v ? atoi(v) : 0; }
 
+// 64 rows at a time side by side: 64 neighbouring threads then read neighbouring numbers of 16 bytes, not each its own cache line
+static void weave(void * data, int64_t rows, int64_t row) {
+    struct cell { char x[16]; };
+    std::vector<cell> was((size_t) (64 * row));
+    for (cell * at = (cell *) data; rows > 0; rows -= 64, at += 64 * row) {
+        memcpy(was.data(), at, was.size() * sizeof(cell));
+        for (int64_t r = 0; r < 64; r++) for (int64_t i = 0; i < row; i++) at[i * 64 + r] = was[(size_t) (r * row + i)];
+    }
+}
+
 // copy the table's last rows into a plain layout: weights as bytes 0..63 (true value + 32), scales + 128, one float per 256
 static void stage(const void * matrix, const block_q6_K * src, int64_t nrow, int64_t nblocks) {
-    if (!envi("GGML_GPU_SCORE") || nblocks * QK_K != NCOL || nrow < 40000) return;
+    if (!envi("GGML_GPU_SCORE") || envi("GGML_SPLIT_SKIM") > 0 || nblocks * QK_K != NCOL || nrow < 40000) return;
     const char * share = getenv("GGML_GPU_SCORE_MAX");
     S.matrix = matrix;
     S.nrow   = nrow;
     S.cap    = std::min(MAXR, (int64_t) (nrow * (share ? atof(share) : 0.75))) / 64 * 64;
-    S.split[0] = S.split[1] = 0;
+    S.split[0] = S.split[1] = S.split[2] = 0;
     S.fresh  = true;
     S.w.resize(S.cap * NCOL);
     S.s.resize(S.cap * NCOL / 16);
-    S.d.resize(S.cap * nblocks);
+    S.d.assign((size_t) (S.cap * nblocks * 2), 0); // the second number of each pair is for other types
     const block_q6_K * from = src + (nrow - S.cap) * nblocks;
     for (int64_t r = 0; r < S.cap; r++) {
         for (int64_t b = 0; b < nblocks; b++) {
@@ -71,111 +82,10 @@ static void stage(const void * matrix, const block_q6_K * src, int64_t nrow, int
                 }
             }
             for (int i = 0; i < QK_K / 16; i++) S.s[(r * nblocks + b) * 16 + i] = (uint8_t) (x.scales[i] + 128);
-            S.d[r * nblocks + b] = GGML_CPU_FP16_TO_FP32(x.d);
+            S.d[(r * nblocks + b) * 2] = x.d;
         }
     }
-}
-
-static const char * SHADER = R"(#version 430
-layout(local_size_x = 64) in;
-layout(binding = 0) uniform usamplerBuffer wt;
-layout(binding = 1) uniform usamplerBuffer st;
-layout(binding = 2) uniform samplerBuffer dt;
-layout(std140, binding = 0) uniform A { vec4 a[512]; vec4 asum[32]; vec4 ad[2]; }; // asum undoes the +32 on the weights
-layout(std430, binding = 2) writeonly buffer O { float o[]; };
-layout(location = 0) uniform uint nrows;
-layout(location = 1) uniform uint start;
-layout(location = 2) uniform uint at;
-void main() {
-  uint out_row = gl_GlobalInvocationID.x;
-  if (out_row >= nrows) return;
-  uint row = start + out_row;
-  vec4 d0 = texelFetch(dt, int(row * 2u)) * ad[0];
-  vec4 d1 = texelFetch(dt, int(row * 2u + 1u)) * ad[1];
-  float total = 0.0;
-  for (uint b = 0u; b < 8u; b++) {
-    uvec4 sw = texelFetch(st, int(row * 8u + b));
-    float sum = 0.0;
-    for (uint i = 0u; i < 4u; i++) {
-      vec4 sc = unpackUnorm4x8(sw[i]) * 255.0 - 128.0;
-      for (uint j = 0u; j < 4u; j++) {
-        uint t = b * 16u + i * 4u + j;
-        uvec4 u = texelFetch(wt, int(row * 128u + t));
-        sum += sc[j] * (dot(unpackUnorm4x8(u.x), a[t * 4u])      + dot(unpackUnorm4x8(u.y), a[t * 4u + 1u])
-                      + dot(unpackUnorm4x8(u.z), a[t * 4u + 2u]) + dot(unpackUnorm4x8(u.w), a[t * 4u + 3u]) - asum[t >> 2u][t & 3u]);
-      }
-    }
-    total += sum * (b < 4u ? d0[b] : d1[b - 4u]);
-  }
-  o[at + out_row] = total * 255.0;
-}
-)";
-
-// the same for four vectors at a time, which reads the table from memory only once
-static const char * SHADER4 = R"(#version 430
-layout(local_size_x = 64) in;
-layout(binding = 0) uniform usamplerBuffer wt;
-layout(binding = 1) uniform usamplerBuffer st;
-layout(binding = 2) uniform samplerBuffer dt;
-layout(std140, binding = 0) uniform A { vec4 a[2048]; vec4 asum[128]; vec4 ad[8]; }; // asum and ad: one component per vector
-layout(std430, binding = 2) writeonly buffer O { float o[]; };
-layout(location = 0) uniform uint nrows;
-layout(location = 1) uniform uint start;
-layout(location = 2) uniform uint at;
-void main() {
-  uint out_row = gl_GlobalInvocationID.x;
-  if (out_row >= nrows) return;
-  uint row = start + out_row;
-  vec4 d0 = texelFetch(dt, int(row * 2u));
-  vec4 d1 = texelFetch(dt, int(row * 2u + 1u));
-  vec4 total = vec4(0.0);
-  for (uint b = 0u; b < 8u; b++) {
-    uvec4 sw = texelFetch(st, int(row * 8u + b));
-    vec4 sum = vec4(0.0);
-    for (uint i = 0u; i < 4u; i++) {
-      vec4 sc = unpackUnorm4x8(sw[i]) * 255.0 - 128.0;
-      for (uint j = 0u; j < 4u; j++) {
-        uint t = b * 16u + i * 4u + j, k = t * 16u;
-        uvec4 u = texelFetch(wt, int(row * 128u + t));
-        vec4 x = unpackUnorm4x8(u.x), y = unpackUnorm4x8(u.y), z = unpackUnorm4x8(u.z), w = unpackUnorm4x8(u.w);
-        vec4 s = vec4(dot(x, a[k]),       dot(x, a[k + 4u]), dot(x, a[k + 8u]),  dot(x, a[k + 12u]))
-               + vec4(dot(y, a[k + 1u]),  dot(y, a[k + 5u]), dot(y, a[k + 9u]),  dot(y, a[k + 13u]))
-               + vec4(dot(z, a[k + 2u]),  dot(z, a[k + 6u]), dot(z, a[k + 10u]), dot(z, a[k + 14u]))
-               + vec4(dot(w, a[k + 3u]),  dot(w, a[k + 7u]), dot(w, a[k + 11u]), dot(w, a[k + 15u]));
-        sum += sc[j] * (s - asum[t]);
-      }
-    }
-    total += sum * ad[b] * (b < 4u ? d0[b] : d1[b - 4u]);
-  }
-  total *= 255.0;
-  o[at + out_row] = total.x;
-  o[at + nrows + out_row] = total.y;
-  o[at + 2u * nrows + out_row] = total.z;
-  o[at + 3u * nrows + out_row] = total.w;
-}
-)";
-
-// SHADER4 written out without loops: every activation then has a fixed place, which this chip reads from its constant store instead of fetching it from memory
-static std::string flat4() {
-    std::string s(SHADER4, strstr(SHADER4, "  vec4 total"));
-    s += "  vec4 total = vec4(0.0), sum, sc, x, y, z, w;\n  uvec4 sw, u;\n";
-    char t[900];
-    for (int g = 0; g < 128; g++) { // 16 weights each
-        const int b = g / 16, k = g * 16;
-        if (g % 16 == 0) { snprintf(t, sizeof(t), "  sum = vec4(0.0); sw = texelFetch(st, int(row * 8u + %du));\n", b); s += t; }
-        if (g % 4 == 0) { snprintf(t, sizeof(t), "  sc = unpackUnorm4x8(sw[%d]) * 255.0 - 128.0;\n", g / 4 % 4); s += t; }
-        snprintf(t, sizeof(t), "  u = texelFetch(wt, int(row * 128u + %du)); x = unpackUnorm4x8(u.x); y = unpackUnorm4x8(u.y); z = unpackUnorm4x8(u.z); w = unpackUnorm4x8(u.w);\n  sum += sc[%d] * (", g, g % 4);
-        s += t;
-        for (int i = 0; i < 4; i++) {
-            const char c = "xyzw"[i];
-            snprintf(t, sizeof(t), "vec4(dot(%c, a[%d]), dot(%c, a[%d]), dot(%c, a[%d]), dot(%c, a[%d])) %c ", c, k + i, c, k + i + 4, c, k + i + 8, c, k + i + 12, i < 3 ? '+' : '-');
-            s += t;
-        }
-        snprintf(t, sizeof(t), "asum[%d]);\n", g);
-        s += t;
-        if (g % 16 == 15) { snprintf(t, sizeof(t), "  total += sum * ad[%d] * d%d[%d];\n", b, b / 4, b % 4); s += t; }
-    }
-    return s + strstr(SHADER4, "  total *= 255.0;");
+    weave(S.w.data(), S.cap, NCOL / 16); weave(S.s.data(), S.cap, nblocks); weave(S.d.data(), S.cap, nblocks / 2);
 }
 
 // the few EGL and GL entry points used, looked up at run time so nothing new is needed to build
@@ -239,50 +149,9 @@ static const char * init() {
 #define SSE2G_LOAD(r, name, args) name = (r (*) args) proc(#name); if (!name) return "missing " #name;
     SSE2G_GL(SSE2G_LOAD)
 
-    const auto t0 = std::chrono::steady_clock::now();
-    if (const char * why = build(SHADER, S.prog[0])) return why; // one vector gains nothing without loops
-    const std::string many = envi("GGML_GPU_SCORE_LOOPS") ? SHADER4 : flat4();
     int room = 0;
     glGetIntegerv(0x8A30, &room); // largest uniform block
-    const char * why = room < (int) (4 * ONE * 4) ? "uniform blocks are too small" : build(many.c_str(), S.prog[1]);
-    if (envi("GGML_GPU_SCORE_LOG")) fprintf(stderr, "gpu-score: shaders ready after %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    S.four = !why;
-    if (why) fprintf(stderr, "gpu-score: single tokens only, %s\n", why);
-    glGenBuffers(1, &S.out);
-    glBindBuffer(0x90D2, S.out);
-    glBufferData(0x90D2, MAXR * 4 * 4, nullptr, 0x88E9); // GL_DYNAMIC_READ; grows with the batch
-    S.room = MAXR * 4;
-    glGenBuffers((int) (MAXN / 4), S.ubo);
-    for (unsigned u : S.ubo) {
-        glBindBuffer(0x8A11, u);
-        glBufferData(0x8A11, 4 * ONE * 4, nullptr, 0x88E8);
-    }
-    return nullptr;
-}
-
-// the copied rows, again whenever a new table has been staged
-static const char * upload() {
-    const void * data[3]   = { S.w.data(), S.s.data(), S.d.data() };
-    const long bytes[3]    = { (long) S.w.size(), (long) S.s.size(), (long) (S.d.size() * sizeof(float)) };
-    const unsigned fmt[3]  = { 0x8D70, 0x8D70, 0x8814 }; // RGBA32UI, RGBA32UI, RGBA32F
-    if (S.tex[0]) { glDeleteTextures(3, S.tex); glDeleteBuffers(3, S.buf); }
-    glGenBuffers(3, S.buf);
-    glGenTextures(3, S.tex);
-    for (int i = 0; i < 3; i++) {
-        glBindBuffer(0x8C2A, S.buf[i]);
-        glBufferData(0x8C2A, bytes[i], data[i], 0x88E4);
-        glActiveTexture(0x84C0 + i);
-        glBindTexture(0x8C2A, S.tex[i]);
-        glTexBuffer(0x8C2A, fmt[i], S.buf[i]);
-    }
-    glFinish();
-    if (glGetError()) return "could not create the GPU buffers";
-    S.fresh = false;
-    std::vector<uint8_t>().swap(S.w);
-    std::vector<uint8_t>().swap(S.s);
-    std::vector<float>().swap(S.d);
-    fprintf(stderr, "gpu-score: last %lld of %lld rows copied to the GPU\n", (long long) S.cap, (long long) S.nrow);
-    return nullptr;
+    return room < (int) (4 * ONE * 4) ? "uniform blocks are too small" : nullptr;
 }
 
 // make the chip usable from this thread, and give it up again
@@ -301,6 +170,45 @@ static bool context() {
 }
 static void leave() {}
 
+} // namespace sse2g
+
+#include "sse2-gpu-layer.h"
+
+namespace sse2g {
+
+static table T; // the table's rows on the chip
+
+// the copied rows, again whenever a new table has been staged
+static const char * upload() {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int n : { 4, 1, 2 }) {
+        const char * why = L.prog[n % 4][6][NCOL / QK_K] ? nullptr : layer_build(6, NCOL / QK_K, n, false);
+        if (why) return why;
+    }
+    if (!S.out) {
+        glGenBuffers(1, &S.out);
+        glGenBuffers((int) (MAXN / 4), S.ubo);
+        for (unsigned u : S.ubo) { glBindBuffer(0x8A11, u); glBufferData(0x8A11, 4 * ONE * 4, nullptr, 0x88E8); }
+    }
+    if (T.tex[0]) layer_drop(T);
+    T = {};
+    T.kind = 6; T.blocks = NCOL / QK_K; T.first = S.nrow - S.cap; T.cap = S.cap;
+    const void * data[3] = { S.w.data(), S.s.data(), S.d.data() };
+    const long bytes[3]  = { (long) S.w.size(), (long) S.s.size(), (long) (S.d.size() * sizeof(uint32_t)) };
+    layer_upload(T, data, bytes);
+    glFinish();
+    if (glGetError()) return "could not create the GPU buffers";
+#ifdef SSE2G_DIRECT
+    for (int n : { 4, 1, 2 }) layer_record(T, n);
+#endif
+    S.fresh = false;
+    std::vector<uint8_t>().swap(S.w);
+    std::vector<uint8_t>().swap(S.s);
+    std::vector<uint32_t>().swap(S.d);
+    fprintf(stderr, "gpu-score: last %lld of %lld rows copied to the GPU in %.0f ms\n", (long long) S.cap, (long long) S.nrow, layer_ms(t0));
+    return nullptr;
+}
+
 static bool ready() {
     if (S.failed || !S.matrix) return false;
     if (!context()) { S.failed = true; return false; }
@@ -313,26 +221,29 @@ static bool ready() {
     return true;
 }
 
-// what the shaders need to know about one vector, or about four interleaved ones
-static void describe(const block_q8_K * a, float * u) {
-    for (int i = 0; i < 2048; i++) u[i] = a[i / QK_K].qs[i % QK_K];
-    for (int g = 0; g < 128; g++) {
-        float sum = 0;
-        for (int i = 0; i < 16; i++) sum += u[g * 16 + i];
-        u[2048 + g] = sum * (32.0f / 255.0f);
-    }
-    for (int b = 0; b < 8; b++) u[2048 + 128 + b] = a[b].d;
+// what the shaders need to know about vector v and the three after it, or about a single one
+static void describe(const void * activations, int64_t v, bool four, float * u) {
+    const char * a = (const char *) activations + (size_t) (v * T.blocks) * sizeof(block_q8_K);
+    if (four) layer_describe((const block_q8_Kx4 *) a, T.blocks, 6, u); else layer_describe1((const block_q8_K *) a, T.blocks, 6, u);
 }
 
-static void describe4(const block_q8_Kx4 * a, float * u) {
-    for (int t = 0; t < 128; t++) for (int m = 0; m < 4; m++) { // 16 activations of each vector in turn
-        const int8_t * q = a[t / 16].qs + (t % 16) * 64 + m * 8;
-        float * to = u + (t * 4 + m) * 16;
-        int sum = 0;
-        for (int i = 0; i < 8; i++) { to[i] = q[i]; to[i + 8] = q[i + 32]; sum += q[i] + q[i + 32]; }
-        u[4 * 2048 + t * 4 + m] = (float) sum * (32.0f / 255.0f);
+// straight to the kernel; false if that isn't possible
+static bool begin_direct(const void * activations, int64_t take, int64_t n) {
+#ifdef SSE2G_DIRECT
+    using namespace direct;
+    if (!D.on || D.failed || take * ((n + 3) / 4 * 4) * 4 > OUT || !T.four.good || !T.one.good || !T.two.good) return false;
+    step steps[MAXN / 4];
+    int k = 0;
+    for (int64_t v = 0; v < n; v += 4) {
+        const bool four = n - v > 1;
+        const int64_t input = AT_INPUTS + v / 4 * FULL;
+        describe(activations, v, four, (float *) (D.mem + input));
+        steps[k++] = { n - v == 2 ? &T.two : four ? &T.four : &T.one, (uint32_t) take, (uint32_t) (S.cap - take), (uint32_t) (v * take), input };
     }
-    for (int b = 0; b < 8; b++) for (int m = 0; m < 4; m++) u[4 * (2048 + 128) + b * 4 + m] = a[b].d[m];
+    return send(steps, k);
+#else
+    return false;
+#endif
 }
 
 // thread 0 only: start the chip on the last rows for n vectors; pool = how many trailing rows are this machine's to do
@@ -340,36 +251,35 @@ static void begin(const struct ggml_tensor * t, const void * activations, int64_
     rows = 0;
     if (!S.matrix || t->data != S.matrix || n < 1 || n > MAXN) return;
     const int64_t most = std::min(S.cap, pool / 64 * 64);
-    if (most < 64 || !ready() || (n > 1 && !S.four)) return;
-    double & split = S.split[n > 1];
-    if (split <= 0) split = 0.4 * (double) pool;
+    if (most < 64 || !ready()) return;
+    double & split = S.split[n == 2 ? 2 : n > 1];
+    if (split <= 0) split = (n > 1 ? 0.7 : 0.62) * (double) pool; // about what it settles at
     int64_t take = (int64_t) split / 64 * 64;
     take = take < 64 ? 64 : take > most ? most : take;
 
-    const int64_t want = take * ((n + 3) / 4 * 4);
-    glBindBuffer(0x90D2, S.out);
-    if (S.room < want) { glBufferData(0x90D2, (long) (want * 4), nullptr, 0x88E9); S.room = want; }
-    glBindBufferBase(0x90D2, 2, S.out);
-    for (int i = 0; i < 3; i++) {
-        glActiveTexture(0x84C0 + i);
-        glBindTexture(0x8C2A, S.tex[i]);
+    S.direct = begin_direct(activations, take, n);
+    if (!S.direct) {
+        const int64_t want = take * ((n + 3) / 4 * 4);
+        glBindBuffer(0x90D2, S.out);
+        if (S.room < want) { glBufferData(0x90D2, (long) (want * 4), nullptr, 0x88E9); S.room = want; }
+        glBindBufferBase(0x90D2, 2, S.out);
+        for (int i = 0; i < 3; i++) { glActiveTexture(0x84C0 + i); glBindTexture(0x8C2A, T.tex[i]); }
+        alignas(16) float u[4 * ONE];
+        for (int64_t v = 0; v < n; v += 4) { // a tail of one vector is stored by itself
+            const bool four = n - v > 1;
+            describe(activations, v, four, u);
+            glBindBuffer(0x8A11, S.ubo[v / 4]);
+            glBufferSubData(0x8A11, 0, (four ? 4 : 1) * ONE * 4, u);
+            glUseProgram(L.prog[four ? 0 : 1][6][T.blocks]);
+            glBindBufferBase(0x8A11, 0, S.ubo[v / 4]);
+            glUniform1ui(0, (unsigned) take);
+            glUniform1ui(1, (unsigned) (S.cap - take));
+            glUniform1ui(2, (unsigned) (v * take));
+            glDispatchCompute((unsigned) (take / 64), 1, 1);
+        }
+        glMemoryBarrier(0xFFFFFFFFu);
+        glFlush();
     }
-    float u[4 * ONE];
-    for (int64_t v = 0; v < n; v += 4) { // a tail of one vector is stored by itself
-        const bool four = n - v > 1;
-        const char * a = (const char *) activations + (size_t) (v * 8) * sizeof(block_q8_K);
-        if (four) describe4((const block_q8_Kx4 *) a, u); else describe((const block_q8_K *) a, u);
-        glBindBuffer(0x8A11, S.ubo[v / 4]);
-        glBufferSubData(0x8A11, 0, (four ? 4 : 1) * ONE * 4, u);
-        glUseProgram(S.prog[four]);
-        glBindBufferBase(0x8A11, 0, S.ubo[v / 4]);
-        glUniform1ui(0, (unsigned) take);
-        glUniform1ui(1, (unsigned) (S.cap - take));
-        glUniform1ui(2, (unsigned) (v * take));
-        glDispatchCompute((unsigned) (take / 64), 1, 1);
-    }
-    glMemoryBarrier(0xFFFFFFFFu);
-    glFlush();
     S.t    = t;
     S.act  = activations;
     S.pool = pool;
@@ -402,19 +312,29 @@ static void verify(const float * gpu, int64_t stride) {
 static void finish(float * dst, int64_t stride) {
     using clock = std::chrono::steady_clock;
     const auto t1 = clock::now();
-    glFinish(); // fences take 500 ms on this driver
-    const auto t2 = clock::now();
     float * at = dst + S.nrow - rows;
-    glBindBuffer(0x90D2, S.out);
-    for (int64_t v = 0; v < S.n; v++) glGetBufferSubData(0x90D2, (long) (v * rows * 4), (long) (rows * 4), at + v * stride);
+    bool done = false;
+#ifdef SSE2G_DIRECT
+    done = S.direct && direct::wait();
+#endif
+    if (S.direct && !done) { sse2net_mul(S.t, S.act, S.n, at, stride, S.nrow - rows, rows); return; } // never seen, but then it is done here
+    if (!S.direct) glFinish(); // fences take 500 ms on this driver
+    const auto t2 = clock::now();
+#ifdef SSE2G_DIRECT
+    if (S.direct) for (int64_t v = 0; v < S.n; v++) memcpy(at + v * stride, direct::D.sums + v * rows, (size_t) rows * sizeof(float));
+#endif
+    if (!S.direct) {
+        glBindBuffer(0x90D2, S.out);
+        for (int64_t v = 0; v < S.n; v++) glGetBufferSubData(0x90D2, (long) (v * rows * 4), (long) (rows * 4), at + v * stride);
+    }
     // balance on wall-clock time
-    double & split = S.split[S.n > 1];
+    double & split = S.split[S.n == 2 ? 2 : S.n > 1];
     const double cpu = std::chrono::duration<double>(t1 - S.t0).count(), wait = std::chrono::duration<double>(t2 - t1).count();
-    if (wait > 0.0008 && cpu > 0) {
+    if (wait > (S.direct ? 0.0003 : 0.0008) && cpu > 0) {
         const double rc = (double) (S.pool - rows) / cpu, rg = (double) rows / (cpu + wait);
         split = 0.6 * split + 0.4 * ((double) S.pool * rg / (rg + rc));
     } else {
-        split *= 1.04; // the chip was already done, so give it more
+        split *= 1.02; // the chip was already done, so give it more
     }
     split = std::min(split, (double) std::min(S.cap, S.pool));
     static struct { int calls; double cpu, wait, rows, n; } sum[2] = {}; // for one vector and for several
@@ -432,9 +352,11 @@ static void finish(float * dst, int64_t stride) {
 
 } // namespace sse2g
 
-#include "sse2-gpu-layer.h"
+#include "sse2-skim.h"
 
 // for split-helper.cpp, which links llama.cpp's CPU library
+extern "C" int64_t sse2gpu_begin(const struct ggml_tensor * t, const void * act, int64_t pool, int64_t n);
+extern "C" void sse2gpu_finish(float * dst, int64_t stride);
 extern "C" int64_t sse2gpu_begin(const struct ggml_tensor * t, const void * act, int64_t pool, int64_t n) { sse2g::begin(t, act, pool, n); return sse2g::rows; }
 extern "C" void sse2gpu_finish(float * dst, int64_t stride) { sse2g::finish(dst, stride); }
 extern "C" void sse2gpu_warm() { if (sse2g::ready()) sse2g::leave(); }

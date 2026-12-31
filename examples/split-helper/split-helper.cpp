@@ -8,7 +8,9 @@
 #include "repack.h"
 #include "sse2-attn.h"
 #include "sse2-dnet.h"
+#include "sse2-mesh.h"
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/resource.h>
@@ -20,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 #include <omp.h>
 #include <sched.h>
@@ -31,10 +34,13 @@ extern "C" void sse2gpu_finish(float * dst, int64_t stride);
 extern "C" void sse2gpu_warm();
 extern "C" bool sse2gpu_layer_warm(const struct ggml_tensor * t);
 extern "C" void sse2gpu_layer_clear();
+extern "C" void sse2skim_clear();
 
 struct held { ggml_context * ctx; ggml_backend_buffer_t buf; ggml_tensor * t; };
 
 static int spin_ms = 20;
+static int door = -1; // the socket that takes calls
+static int answer_door();
 static int64_t log_n = 1; // SPLIT_LOG_N: requests for this many vectors are timed, each group by itself
 
 // read one matrix block and let ggml reorder it exactly as llama.cpp does at load
@@ -66,6 +72,23 @@ static void score(const held & h, const void * act, int64_t n, float * out, int6
 
 static void all_here() {
     #pragma omp barrier
+}
+
+// the best rows of the output matrix without scoring all of them
+static void skim_best(void * skim, const void * act, int64_t n, int64_t top, std::vector<split_hit> & h) {
+    h.resize((size_t) (n * top));
+    sse2skim_begin(skim, act, n, top);
+    #pragma omp parallel num_threads(2)
+    {
+        sse2skim_scan(skim, omp_get_thread_num() == 0);
+        all_here();
+        sse2skim_choose(skim);
+        all_here();
+        sse2skim_rescore(skim);
+        all_here();
+        sse2skim_best(skim, h.data(), 0);
+    }
+    sse2skim_verify(skim, act);
 }
 
 // this helper's slice of a whole feed-forward block for n vectors
@@ -147,6 +170,200 @@ static bool attn_set(int fd, const split_msg & m, const std::vector<held> & mats
     return true;
 }
 
+// connections to the other helpers
+struct links {
+    std::vector<int> fds;
+    int fd[sse2mesh::MOST];
+    int parts = 0; // 0 = not connected
+    ~links() { hang_up(); }
+    void hang_up() { for (int f : fds) close(f); fds.clear(); parts = 0; }
+    bool connect_all(const std::vector<split_address> & where, int me, uint64_t secret);
+};
+
+// calls the helpers before this one, waits for those after it
+bool links::connect_all(const std::vector<split_address> & where, int me, uint64_t secret) {
+    const int parts1 = (int) where.size() + 1;
+    const int one = 1;
+    const timeval most = { 5, 0 };
+    const auto tune = [&](int f) {
+        setsockopt(f, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(f, SOL_SOCKET, SO_SNDTIMEO, &most, sizeof(most));
+        setsockopt(f, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof(most));
+        split_busy(f);
+    };
+    for (int j = 0; j < me; j++) {
+        const int f = socket(AF_INET, SOCK_STREAM, 0);
+        if (f < 0) return false;
+        fds.push_back(f);
+        tune(f);
+        split_buffers(f);
+        sockaddr_in a = {};
+        a.sin_family = AF_INET; a.sin_addr.s_addr = where[(size_t) j].ip; a.sin_port = (in_port_t) where[(size_t) j].port;
+        split_msg hello = {};
+        hello.magic = SPLIT_MAGIC; hello.kind = SPLIT_MESH_HELLO; hello.id = (uint32_t) me; hello.rows = secret;
+        if (connect(f, (sockaddr *) &a, sizeof(a)) != 0 || !split_send(f, &hello, sizeof(hello))) { perror("helper: reaching another helper"); return false; }
+        fd[j] = f;
+    }
+    std::vector<bool> here((size_t) parts1, false);
+    for (int left = parts1 - 2 - me; left > 0;) {
+        pollfd q = { door, POLLIN, 0 };
+        if (poll(&q, 1, 10000) <= 0) { fprintf(stderr, "helper: %d other helpers didn't call\n", left); return false; }
+        const int f = answer_door();
+        if (f < 0) continue;
+        tune(f);
+        split_msg hello = {};
+        if (!split_recv(f, &hello, sizeof(hello)) || hello.magic != SPLIT_MAGIC || hello.kind != SPLIT_MESH_HELLO || hello.rows != secret || (int) hello.id <= me || (int) hello.id >= parts1 - 1 || here[hello.id]) { close(f); continue; }
+        here[hello.id] = true;
+        fds.push_back(f);
+        fd[hello.id] = f;
+        left--;
+    }
+    parts = parts1;
+    return true;
+}
+
+// a set of layers through which the machines pass tokens with direct exchange (sse2-mesh.h): this helper's share
+struct meshed : sse2mesh::machine {
+    links & to;
+    split_mesh_ends ends = {};
+    std::vector<float> last;                   // weights of the norm before the output matrix
+    std::vector<held> & mats;
+    std::vector<struct dnet> & nets;
+    std::vector<std::unique_ptr<struct attn>> & looks;
+    std::vector<split_mesh_layer> l;
+    std::vector<std::vector<float>> weights;   // per layer: both norms, for delta-net also the scales, biases and factors of the gates
+    std::vector<sse2dnet::gates> gates;
+    std::vector<sse2mesh::layer> plain;
+    sse2mesh::pass p;
+    sse2ffn::job block;
+    sse2dnet::job net;
+    sse2attn::job look;
+    sse2attn::plan plan;
+    sse2attn::turns turns;
+    std::vector<ggml_fp16_t> box;
+    bool ready = false, keep = false;
+    int64_t n_rep = 0;
+
+    meshed(links & to, std::vector<held> & mats, std::vector<struct dnet> & nets, std::vector<std::unique_ptr<struct attn>> & looks) : to(to), mats(mats), nets(nets), looks(looks) {}
+    ~meshed() override { p.time.print("helper"); }
+
+    const ggml_tensor * rows(int which, int, int64_t & first, int64_t & count) override {
+        const bool in = which == INPUT;
+        count = in ? ends.in_each : ends.out_each;
+        first = p.me * (count - (in ? ends.in_low : ends.out_low));
+        return mats[(in ? ends.input : ends.output) - 1].t;
+    }
+
+    sse2ffn::job & ffn(int64_t il, int, int64_t n) override {
+        const split_mesh_layer & x = l[(size_t) il];
+        block.up = mats[x.up].t; block.gate = mats[x.gate].t; block.down = mats[x.down].t; block.first = 0; block.cols = block.down->ne[0]; block.n = n; block.chips = true;
+        return block;
+    }
+    sse2dnet::job & dnet(int64_t il, int part, int64_t n, const float * gb) override {
+        struct dnet & d = nets[l[(size_t) il].id];
+        d.l.in = mats[d.in].t; d.l.z = mats[d.z].t;
+        net.l = &d.l; net.out = mats[d.out].t; net.first = 0; net.heads = d.l.all; net.n = n; net.n_rep = n_rep; net.keep = keep; net.last = true; net.chips = true;
+        net.step = p.heads; net.gate = gb + part * d.l.all; net.beta = net.gate + n * p.heads;
+        return net;
+    }
+    sse2attn::job & attn(int64_t il, int, int64_t n) override {
+        struct attn & a = *looks[l[(size_t) il].id];
+        const int64_t d = a.l.dim, ret0 = a.s.ret0, ret1 = a.s.ret1;
+        a.l.q = mats[a.s.q].t; a.l.k = mats[a.s.k].t; a.l.v = mats[a.s.v].t;
+        look.l = &a.l; look.out = mats[a.s.out].t; look.p = &plan; look.table = turns.get(a.l, plan.pos, n);
+        look.first = a.s.first; look.heads = a.s.heads; look.t0 = 0; look.n = n; look.chips = true;
+        look.keys_of_heads();
+        box.resize((size_t) (n * (ret1 - ret0) * 2 * d));
+        look.save = [this, d, ret0, ret1](int64_t kv, int64_t t, const ggml_fp16_t * h) {
+            if (kv >= ret0 && kv < ret1) memcpy(box.data() + (t * (ret1 - ret0) + kv - ret0) * 2 * d, h, (size_t) (2 * d) * sizeof(*h));
+        };
+        return look;
+    }
+    void heads(int64_t il, int part, int64_t & first, int64_t & count) override { count = nets[l[(size_t) il].id].l.all; first = part * count; }
+    size_t keys(int64_t, int) override { return box.size() * sizeof(ggml_fp16_t); }
+    char * keys_at(int64_t, int) override { return (char *) box.data(); }
+
+    // reads what the main machine says about the layers; false if it makes no sense
+    bool set(int fd, const split_msg & m) {
+        const int64_t wide = (int64_t) m.ncols, H = m.top;
+        if (m.n < 2 || m.n > (uint32_t) sse2mesh::MOST || m.id + 1 >= m.n || m.count < 1 || m.count > 4096 || wide < 1 || wide > 1 << 20 || wide % QK_K || wide / QK_K < m.n || H < 0 || H > 4096) return false;
+        std::vector<split_address> where(m.n - 1);
+        if (!split_recv(fd, where.data(), where.size() * sizeof(split_address)) || !split_recv(fd, &ends, sizeof(ends))) return false;
+        if (ends.input > mats.size() || ends.output > mats.size() || !ends.output != !ends.top) return false;
+        if (ends.output) {
+            last.resize((size_t) wide);
+            if (!split_recv(fd, last.data(), last.size() * sizeof(float))) return false;
+        }
+        l.assign(m.count, {}); weights.assign(m.count, {}); gates.assign(m.count, {}); plain.assign(m.count, {});
+        for (size_t il = 0; il < m.count; il++) {
+            split_mesh_layer & x = l[il];
+            if (!split_recv(fd, &x, sizeof(x)) || std::max({ x.up, x.gate, x.down }) >= mats.size()) return false;
+            const ggml_tensor * up = mats[x.up].t, * gate = mats[x.gate].t, * down = mats[x.down].t;
+            if (up->ne[0] != wide || !ggml_are_same_shape(up, gate) || up->ne[1] != down->ne[0] || down->ne[1] != wide) return false;
+            if (x.linear) {
+                if (x.id >= nets.size() || nets[x.id].l.all * (int64_t) (m.n - 1) >= H || mats[nets[x.id].out].t->ne[1] != wide || mats[nets[x.id].in].t->ne[0] != wide) return false;
+            } else if (x.id >= looks.size() || !looks[x.id] || mats[looks[x.id]->s.out].t->ne[1] != wide || mats[looks[x.id]->s.q].t->ne[0] != wide) return false;
+            const size_t norms = (size_t) (2 * wide), scales = x.linear ? (size_t) (2 * H * (wide / QK8_0)) : 0;
+            weights[il].resize(norms + scales + (x.linear ? (size_t) (2 * H) : 0));
+            float * w = weights[il].data();
+            if (!split_recv(fd, w, norms * sizeof(float))) return false;
+            plain[il].linear = x.linear != 0; plain[il].eps = x.eps; plain[il].norm[0] = w; plain[il].norm[1] = w + wide;
+            if (!x.linear) continue;
+            sse2dnet::gates & g = gates[il];
+            g.heads = H; g.cols = wide;
+            g.q.resize((size_t) (2 * H * wide));
+            if (!split_recv(fd, g.q.data(), g.q.size()) || !split_recv(fd, w + norms, (scales + (size_t) (2 * H)) * sizeof(float))) return false;
+            g.scale.assign(w + norms, w + norms + scales);
+            g.bias = w + norms + scales; g.a = g.bias + H;
+            plain[il].gates = &g;
+        }
+        p.parts = (int) m.n; p.me = (int) m.id; p.wide = wide; p.heads = H; p.layers = plain.data(); p.count = m.count; p.m = this;
+        p.wide_in = ends.input ? mats[ends.input - 1].t->ne[0] : 0; p.top = ends.top; p.last.eps = ends.eps; p.last.norm[0] = last.data();
+        int64_t first, count;
+        if (ends.input  && (rows(INPUT, p.me, first, count)->ne[1] < first + count || first < 0 || first % 8 || count != p.to(p.me) - p.from(p.me))) return false;
+        if (ends.output && (rows(OUTPUT, p.me, first, count)->ne[1] < first + count || first < 0 || first % 8 || count < p.top || mats[ends.output - 1].t->ne[0] != wide)) return false;
+        p.time_n = getenv("SPLIT_LOG_N") ? log_n : 0;
+        if (getenv("SPLIT_AWAKE")) p.awake = atof(getenv("SPLIT_AWAKE"));
+        if (m.rows) { to.hang_up(); to.connect_all(where, p.me, m.rows); }
+        ready = to.parts == p.parts;
+        std::copy(to.fd, to.fd + p.parts, p.fd);
+        p.fd[p.parts - 1] = fd;
+        p.warm();
+        return true;
+    }
+    // one pass; false if a machine is lost or the request makes no sense
+    bool pass(int fd, const split_msg & m) {
+        const int64_t n = m.n;
+        if (!ready || n < 1 || n > sse2mesh::TOKENS || m.count > 1 << 26 || m.count2 > m.n) return false;
+        p.start(n);
+        p.some = m.first2 != 0;
+        p.want.resize(m.count2);
+        plan.raw.resize(m.count);
+        keep = m.top & 1; n_rep = m.first;
+        iovec v[2 + sse2mesh::TOKENS];
+        v[0] = { plan.raw.data(), plan.raw.size() * sizeof(int32_t) };
+        v[1] = { p.want.data(), p.want.size() * sizeof(int32_t) };
+        v[2] = { p.act0.data(), p.act0_bytes() };
+        for (int64_t t = 0; !ends.input && t < n; t++) v[2 + t] = { p.x.data() + t * p.wide + p.from(p.me), (size_t) (p.to(p.me) - p.from(p.me)) * sizeof(float) };
+        if (!split_recv_all(fd, v, (int) (2 + (ends.input ? 1 : n)), spin_ms)) return false;
+        for (size_t w = 0; w < p.want.size(); w++) if (p.want[w] < (w ? p.want[w - 1] + 1 : 0) || p.want[w] >= n) return false;
+        for (const split_mesh_layer & x : l) {
+            if (!x.linear) { if (!plan.read(n, looks[x.id]->l.cells) || plan.m != n) return false; continue; }
+            struct dnet & d = nets[x.id];
+            if (n_rep > d.l.pend || (keep && n > d.l.pend)) return false;
+            if (m.top & 2) std::fill(d.state.begin(), d.state.end(), 0.0f);
+        }
+        bool ok = true;
+        #pragma omp parallel num_threads(2)
+        {
+            const bool good = p.run(omp_get_thread_num(), all_here);
+            if (omp_get_thread_num() == 0) ok = good;
+        }
+        if (!ok) fprintf(stderr, "helper: lost machine %d in a pass, errno %d\n", p.who, errno);
+        return ok;
+    }
+};
+
 // the k highest of count scores, kept in a min-heap whose front is the smallest of them
 static void pick_top(const float * out, size_t count, size_t k, std::vector<split_hit> & h) {
     const auto above = [](const split_hit & a, const split_hit & b) { return a.score > b.score; };
@@ -209,6 +426,9 @@ static void serve(int fd) {
     sse2attn::plan plan;
     sse2attn::turns turns;
     std::vector<float> attentions; // ms per attention layer
+    links others;
+    std::vector<std::unique_ptr<meshed>> meshes;
+    std::vector<float> passes; // ms per pass through all layers
     std::vector<float> times; // ms per shared layer matrix (not the output one)
     std::vector<float> blocks; // ms per feed-forward block
     long long n = 0;
@@ -270,13 +490,31 @@ static void serve(int fd) {
             const split_head h = { (uint32_t) mats.size(), 0 };
             sse2gpu_warm(); // set the chip up now, not during the first multiplication
             for (const auto & h : mats) if (!sse2gpu_layer_warm(h.t)) break;
+            for (const auto & h : mats) if (h.t->type == GGML_TYPE_Q6_K && h.t->ne[1] >= 40000) sse2skim_of(h.t, 0, h.t->ne[1]); // the output matrix
             fprintf(stderr, "helper: holding %zu matrices, %.0f MB of weights\n", mats.size(), bytes / 1e6);
             if (!split_send(fd, &h, sizeof(h))) break;
             continue;
         }
-        if (m.kind == SPLIT_FFN || m.kind == SPLIT_RUN || m.kind == SPLIT_DNET || m.kind == SPLIT_ATTN) urgent(m.n <= SPLIT_SLICED ? FIRST : USUAL);
+        if (m.kind == SPLIT_MESH || m.kind == SPLIT_FFN || m.kind == SPLIT_RUN || m.kind == SPLIT_DNET || m.kind == SPLIT_ATTN) urgent(m.n <= SPLIT_SLICED ? FIRST : USUAL);
         if (m.kind == SPLIT_DNET_SET) {
             if (!dnet_set(fd, m, mats, nets)) { fprintf(stderr, "helper: delta-net layer %u refused\n", m.id); break; }
+            continue;
+        }
+        if (m.kind == SPLIT_MESH_SET) {
+            if (m.first != meshes.size() || m.first > 8) break;
+            meshes.emplace_back(new meshed(others, mats, nets, looks));
+            if (!meshes.back()->set(fd, m)) { fprintf(stderr, "helper: the layers for direct exchange make no sense\n"); break; }
+            const split_head h = { meshes.back()->ready ? m.n : 0, 0 };
+            if (!split_send(fd, &h, sizeof(h))) break;
+            continue;
+        }
+        if (m.kind == SPLIT_MESH) {
+            const int64_t t0 = ggml_time_us();
+            if (m.id >= meshes.size() || !meshes[m.id]->pass(fd, m)) break;
+            const double ms1 = (ggml_time_us() - t0) / 1e3;
+            if (m.n == log_n) passes.push_back((float) ms1);
+            ms += ms1;
+            n++;
             continue;
         }
         if (m.kind == SPLIT_DNET_PUT) {
@@ -441,10 +679,14 @@ static void serve(int fd) {
                     have = want;
                 }
                 const int64_t t0 = ggml_time_us();
-                out.resize((size_t) (k * count));
-                score(x, act.data() + (size_t) from * vec, k, out.data(), first, count);
-                all.clear();
-                for (int64_t j = 0; top && j < k; j++) {
+                void * skim = top && top <= count ? sse2skim_of(x.t, first, count) : nullptr;
+                if (skim) skim_best(skim, act.data() + (size_t) from * vec, k, top, all);
+                else {
+                    out.resize((size_t) (k * count));
+                    score(x, act.data() + (size_t) from * vec, k, out.data(), first, count);
+                    all.clear();
+                }
+                for (int64_t j = 0; !skim && top && j < k; j++) {
                     pick_top(out.data() + j * count, (size_t) count, top, hits);
                     all.insert(all.end(), hits.begin(), hits.end());
                 }
@@ -477,11 +719,27 @@ static void serve(int fd) {
     spread("feed-forward blocks", blocks);
     spread("delta-net layers", layers);
     spread("attention layers", attentions);
+    spread("passes with direct exchange", passes);
     sse2gpu_layer_clear();
+    sse2skim_clear();
     for (auto & h : mats) {
         ggml_backend_buffer_free(h.buf);
         ggml_free(h.ctx);
     }
+}
+
+static std::string allow; // addresses that may connect, or empty
+static int answer_door() {
+    sockaddr_in from = {};
+    socklen_t size = sizeof(from);
+    const int fd = accept(door, (sockaddr *) &from, &size);
+    if (fd < 0) return -1;
+    char name[INET_ADDRSTRLEN] = "";
+    inet_ntop(AF_INET, &from.sin_addr, name, sizeof(name));
+    if (allow.empty() || allow.find(std::string(",") + name + ",") != std::string::npos) return fd;
+    fprintf(stderr, "helper: refused %s\n", name);
+    close(fd);
+    return -1;
 }
 
 int main(int argc, char ** argv) {
@@ -497,14 +755,19 @@ int main(int argc, char ** argv) {
     const int one = 1, ls = socket(AF_INET, SOCK_STREAM, 0);
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     if (!split_buffers(ls)) fprintf(stderr, "helper: no permission for large network buffers, long prompts may read slower\n");
+    split_busy(ls);
     sockaddr_in a = {};
     a.sin_family      = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     a.sin_port        = htons((uint16_t) atoi(argv[1]));
-    if (bind(ls, (sockaddr *) &a, sizeof(a)) != 0 || listen(ls, 1) != 0) { perror("helper: listen"); return 1; }
+    // SPLIT_BIND: listen on this address only. SPLIT_ALLOW: addresses that may connect, separated by commas; without it anyone who reaches the port can
+    if (getenv("SPLIT_BIND") && inet_pton(AF_INET, getenv("SPLIT_BIND"), &a.sin_addr) != 1) { fprintf(stderr, "helper: SPLIT_BIND is not an address\n"); return 2; }
+    if (getenv("SPLIT_ALLOW")) allow = std::string(",") + getenv("SPLIT_ALLOW") + ",";
+    door = ls;
+    if (bind(ls, (sockaddr *) &a, sizeof(a)) != 0 || listen(ls, 16) != 0) { perror("helper: listen"); return 1; }
     fprintf(stderr, "helper: ready on port %s\n", argv[1]);
     for (;;) {
-        const int fd = accept(ls, nullptr, nullptr);
+        const int fd = answer_door();
         if (fd < 0) continue;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         const timeval idle = { 900, 0 }; // drop a caller that vanished without closing

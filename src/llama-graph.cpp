@@ -1631,6 +1631,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_logits_ids  = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -4784,6 +4785,10 @@ void llm_graph_context::build_h_nextn_dev() const {
 }
 
 void llm_graph_context::build_sampling() const {
+    if (samplers.empty() && res->t_logits && res->t_logits->op == GGML_OP_MUL_MAT && !cparams.cb_eval) {
+        // only llama_context reads these scores, so the processor may list the real ones, see llama_context::output_logits()
+        res->t_logits->op_params[LLAMA_LIST_PARAM] = LLAMA_LIST_OK;
+    }
     if (samplers.empty() || !res->t_logits) {
         return;
     }
@@ -4835,11 +4840,12 @@ void llm_graph_context::build_sampling() const {
             ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
 
+            ggml_tensor * ids = res->t_logits_ids;
             struct llama_sampler_data data = {
                 /*.logits       =*/ logits_seq,
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
-                /*.candidates   =*/ nullptr,
+                /*.candidates   =*/ ids && ids->ne[1] > 1 ? ggml_view_1d(ctx0, ids, ids->ne[0], row * ids->nb[1]) : ids,
             };
 
             assert(sampler->iface->backend_apply);

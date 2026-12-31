@@ -84,6 +84,14 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // the scores of one output as a list, nullptr if they are a full row
+    struct logits_list {
+        std::vector<llama_token_data> data; // in order of the tokens, p unused
+        float other = 0.0f;                 // the score of all other tokens
+        bool  on    = false;                // the row in `logits` has not been filled in
+    };
+    const logits_list * get_logits_list_ith(int32_t i);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -254,6 +262,12 @@ private:
 
     void output_reorder();
 
+    // take over the scores of n outputs, the first of them being output `first`
+    void output_logits(const ggml_tensor * t, int64_t first, int64_t n);
+
+    // turn the list of an output into a full row
+    void output_fill(int64_t row);
+
     // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
     void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
 
@@ -362,6 +376,7 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+    std::vector<logits_list> logits_lists; // [n_outputs], the outputs whose rows above have not been filled in
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

@@ -40,6 +40,10 @@ class llama_memory_hybrid_context;
 class llama_memory_hybrid_iswa_context;
 
 // certain models (typically multi-modal) can produce different types of graphs
+// mark in the scores' parameters: llama_context::output_logits() is their only reader, so they may be short lists
+static constexpr int LLAMA_LIST_PARAM = GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1;
+static constexpr int LLAMA_LIST_OK    = 0x4c495354;
+
 enum llm_graph_type {
     LLM_GRAPH_TYPE_DEFAULT,
     LLM_GRAPH_TYPE_ENCODER,
@@ -1070,6 +1074,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_logits_ids  = nullptr; // if set, t_logits only has scores for these tokens (I32, for all outputs or a row for each), and all outputs go to backend samplers
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span

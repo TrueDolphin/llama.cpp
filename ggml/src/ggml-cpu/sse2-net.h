@@ -26,10 +26,20 @@
 
 // rows [first, first+count) of a repacked matrix against n quantised vectors; defined in repack.cpp
 extern "C" bool sse2net_mul(const struct ggml_tensor * t, const void * act, int64_t n, float * out, int64_t stride, int64_t first, int64_t count);
+// see sse2-skim.h
+extern "C" void * sse2skim_of(const struct ggml_tensor * t, int64_t first, int64_t rows);
+extern "C" void sse2skim_begin(void * T, const void * act, int64_t n, int64_t top);
+extern "C" void sse2skim_scan(void * T, bool chip);
+extern "C" void sse2skim_choose(void * T);
+extern "C" void sse2skim_rescore(void * T);
+extern "C" void sse2skim_spread(void * T, float * out, int64_t stride, float other);
+extern "C" int64_t sse2skim_list(const void * T, int64_t v, void * out, uint32_t first);
+extern "C" void sse2skim_verify(void * T, const void * act);
 
 namespace sse2net {
 
 static int64_t rows = 0; // leading rows of the current multiplication done elsewhere, read by all CPU threads
+static void * skim = nullptr; // for the output matrix: the coarse copy that finds the best of this machine's own rows, see sse2-skim.h
 
 struct matrix {
     const ggml_tensor * t;
@@ -104,6 +114,7 @@ static int dial(const std::string & host, const std::string & port) {
         timeout(fd, 60);
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         split_buffers(fd);
+        split_busy(fd);
         if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) { close(fd); fd = -1; }
     }
     freeaddrinfo(res);
@@ -118,6 +129,8 @@ static int64_t block_share(const ggml_tensor * t, int & kind, int64_t & parts) {
     int layer, used = 0;
     char name[24] = "";
     kind = PLAIN;
+    // whole blocks of 256 for each helper, and at least one stays here
+    const auto blocks = [](int64_t wide, double own) { return std::min((int64_t) ((double) (wide / QK_K) * (1 - own) / (double) S.peers.size() + 0.5), (wide / QK_K - 1) / (int64_t) S.peers.size()) * QK_K; };
     if (sscanf(t->name, "blk.%d.%23[a-z_].weight%n", &layer, name, &used) != 2 || used == 0 || t->name[used]) return 0;
     parts = !strcmp(name, "attn_qkv_gate") ? 4 : !strcmp(name, "attn_qkv") ? 3 : 1;
     const bool net = parts > 1 || !strcmp(name, "attn_gate") || !strcmp(name, "ssm_out");
@@ -130,14 +143,14 @@ static int64_t block_share(const ggml_tensor * t, int & kind, int64_t & parts) {
         const int64_t wide = q ? t->ne[1] / 2 : t->ne[0]; // q has two rows for every column of the output matrix
         if (wide % QK_K || t->ne[1] % 64 || (q && t->ne[1] % 2)) return 0;
         kind = q ? ROWS : out ? COLUMNS : KEYS;
-        const int64_t share = (int64_t) ((double) (wide / QK_K) * (1 - own) / (double) S.peers.size() + 0.5) * QK_K;
+        const int64_t share = blocks(wide, own);
         return q ? 2 * share : out ? share : t->ne[1];
     }
     static const double own_ffn = env("GGML_SPLIT_OWN_FFN", S.own_batch), own_dnet = env("GGML_SPLIT_OWN_GDN", S.own_batch);
     const double own = net ? own_dnet : own_ffn;
     const int64_t wide = kind == COLUMNS ? t->ne[0] : kind == HEADS ? t->ne[1] / parts : t->ne[1], other = kind == COLUMNS ? t->ne[1] : t->ne[0];
     if (kind == PLAIN || !(net ? dnet : ffn) || wide % QK_K || other % QK_K || (kind == HEADS && t->ne[1] % parts)) { kind = PLAIN; return 0; }
-    return (int64_t) ((double) (wide / QK_K) * (1 - own) / (double) S.peers.size() + 0.5) * QK_K;
+    return blocks(wide, own);
 }
 
 static void open_peers() {
@@ -284,8 +297,14 @@ static void drain() {
 }
 
 // thread 0 only: hand the quantised activations to the helpers
+// the coarse copy of this machine's rows of the output matrix, made on first use
+static void * skim_of(const matrix & m) {
+    return m.output && S.top > 0 ? sse2skim_of(m.t, m.each[1] * (int64_t) S.peers.size(), m.t->ne[1] - m.each[1] * (int64_t) S.peers.size()) : nullptr;
+}
+
 static void begin(const ggml_tensor * src0, const void * act, int64_t n) {
     rows = 0;
+    skim = nullptr;
     S.cur = nullptr;
     if (S.off || S.peers.empty() || n > S.most) return;
     const auto it = S.map.find(src0->data);
@@ -342,10 +361,21 @@ static void begin(const ggml_tensor * src0, const void * act, int64_t n) {
     S.n   = n;
     S.t0  = std::chrono::steady_clock::now();
     rows  = m.each[n > 1] * (int64_t) S.peers.size();
+    if (n <= 32 && (skim = skim_of(m)) != nullptr) sse2skim_begin(skim, act, n, S.top);
 }
 
-// one helper's reply into its rows of dst, stride floats apart per vector; ms keeps the slowest helper's computing time
-static bool receive(const peer & p, float * out, int64_t stride, int64_t count, int top, float & ms) {
+// a row of scores that only lists the real ones
+static split_list * list_of(float * row) { return (split_list *) row; }
+static split_hit  * end_of(split_list * l) { return (split_hit *) (l + 1) + l->count; }
+
+// may the scores of this tensor be lists?
+static bool lists_ok(const ggml_tensor * dst) {
+    static const bool on = env("GGML_SPLIT_LISTS", 1) > 0 && !getenv("GGML_SPLIT_VERIFY") && !getenv("GGML_SPLIT_SKIM_VERIFY");
+    return on && ggml_get_op_params_i32(dst, GGML_MAX_OP_PARAMS / (int) sizeof(int32_t) - 1) == SPLIT_LIST_OK && dst->ne[0] >= 40000;
+}
+
+// one helper's reply into its rows of dst, stride floats apart per vector, or behind the lists there, its rows starting at `first`; ms keeps the slowest helper's computing time
+static bool receive(const peer & p, float * out, int64_t stride, int64_t count, int top, float & ms, bool lists = false, int64_t first = 0) {
     split_head h;
     if (!split_recv(p.fd, &h, sizeof(h), S.spin)) return false;
     ms = std::max(ms, h.ms);
@@ -359,6 +389,17 @@ static bool receive(const peer & p, float * out, int64_t stride, int64_t count, 
     const size_t k = (size_t) std::min<int64_t>(top, count);
     S.hits.resize((size_t) S.n * k);
     if (h.n != S.hits.size() || !split_recv(p.fd, S.hits.data(), S.hits.size() * sizeof(split_hit), S.spin)) return false;
+    if (lists) {
+        for (int64_t j = 0; j < S.n; j++) {
+            split_list * l = list_of(out + j * stride);
+            split_hit * from = S.hits.data() + (size_t) j * k, * to = end_of(l);
+            std::sort(from, from + k, [](const split_hit & a, const split_hit & b) { return a.row < b.row; });
+            if (from[k - 1].row >= (uint64_t) count) return false;
+            for (size_t i = 0; i < k; i++) to[i] = { from[i].row + (uint32_t) first, from[i].score };
+            l->count += (uint32_t) k;
+        }
+        return true;
+    }
     for (int64_t j = 0; j < S.n; j++) {
         std::fill(out + j * stride, out + j * stride + count, UNSENT);
         for (size_t i = 0; i < k; i++) {
@@ -414,8 +455,30 @@ static void verify(const matrix & m, const float * all, int64_t stride, int top)
     S.checked += S.n * remote;
 }
 
+// GGML_SPLIT_SKIM_VERIFY=1: the merged scores against a full scoring of all rows here
+static void verify_best(const matrix & m, const float * all, int64_t stride) {
+    static struct { int64_t n, one, near, forty; double lost, most; } c = {};
+    const int64_t rows = m.t->ne[1], top = 40;
+    std::vector<float> full((size_t) (S.n * rows));
+    std::vector<uint32_t> by((size_t) rows);
+    #pragma omp parallel for num_threads(2) schedule(dynamic, 1)
+    for (int64_t r = 0; r < rows; r += 2048) sse2net_mul(m.t, S.act, S.n, full.data() + r, rows, r, std::min<int64_t>(2048, rows - r));
+    for (int64_t v = 0; v < S.n; v++) {
+        const float * s = full.data() + v * rows, * o = all + v * stride;
+        for (size_t i = 0; i < by.size(); i++) by[i] = (uint32_t) i;
+        std::partial_sort(by.begin(), by.begin() + top, by.end(), [&](uint32_t a, uint32_t b) { return s[a] > s[b]; });
+        bool gone[3] = {};
+        for (int64_t i = 0; i < top; i++) if (memcmp(&s[by[(size_t) i]], &o[by[(size_t) i]], sizeof(float))) { gone[0] |= i == 0; gone[1] |= s[by[(size_t) i]] >= s[by[0]] - 3; gone[2] = true; }
+        double sum = 0, lost = 0;
+        for (int64_t r = 0; r < rows; r++) { const double p = std::exp((double) s[r] - s[by[0]]); sum += p; if (o[r] == UNSENT) lost += p; }
+        c.n++; c.one += gone[0]; c.near += gone[1]; c.forty += gone[2]; c.lost += lost / sum; c.most = std::max(c.most, lost / sum);
+        if (c.n % 50 == 0) fprintf(stderr, "skim verify, all machines: %lld tokens; the best word missed %lld times, one within 3 of the best %lld, one of the best 40 %lld; probability without a score %.2g on average, %.2g at most\n",
+            (long long) c.n, (long long) c.one, (long long) c.near, (long long) c.forty, c.lost / (double) c.n, c.most);
+    }
+}
+
 // thread 0 only, after its own rows: collect the helpers' rows, or compute them here if one is lost
-static void finish(float * dst, int64_t stride) {
+static void finish(float * dst, int64_t stride, bool lists = false) {
     using clock = std::chrono::steady_clock;
     const auto t1 = clock::now();
     const matrix & m = *S.cur;
@@ -423,12 +486,23 @@ static void finish(float * dst, int64_t stride) {
     bool lost = false;
     std::string who;
     float ms = 0;
+    for (int64_t j = 0; lists && j < S.n; j++) *list_of(dst + j * stride) = { { SPLIT_LIST[0], SPLIT_LIST[1] }, 0, UNSENT };
     for (size_t i = 0; i < S.peers.size(); i++) {
         const int64_t each = m.each[S.n > 1], first = (int64_t) i * each;
-        if (!lost && !receive(S.peers[i], dst + first, stride, each, top, ms)) { lost = true; who = S.peers[i].name; }
+        if (!lost && !receive(S.peers[i], lists ? dst : dst + first, stride, each, top, ms, lists, first)) {
+            lost = true; who = S.peers[i].name;
+            if (lists) { // full rows after all
+                sse2skim_spread(skim, dst + (int64_t) S.peers.size() * each, stride, UNSENT);
+                if (first) sse2net_mul(m.t, S.act, S.n, dst, stride, 0, first);
+            }
+        }
         if (lost) sse2net_mul(m.t, S.act, S.n, dst + first, stride, first, each);
     }
     if (lost) { fprintf(stderr, "split: lost at %s for %d vectors\n", m.t->name, (int) S.n); drop("no reply", who); return; }
+    for (int64_t j = 0; lists && j < S.n; j++) {
+        split_list * l = list_of(dst + j * stride);
+        l->count += (uint32_t) sse2skim_list(skim, j, end_of(l), (uint32_t) rows);
+    }
     const auto t2 = clock::now();
     S.calls++;
     S.batches += S.n > 1;
@@ -444,6 +518,7 @@ static void finish(float * dst, int64_t stride) {
         S.own = S.wait = S.helper = S.ops = 0;
     }
     if (getenv("GGML_SPLIT_VERIFY")) verify(m, dst, stride, top);
+    if (m.output && m.t->ne[1] >= 40000 && getenv("GGML_SPLIT_SKIM_VERIFY")) verify_best(m, dst, stride);
 }
 
 // ---- whole feed-forward blocks ----
@@ -533,6 +608,7 @@ static void block_own(const ggml_tensor * up, const ggml_tensor * gate, const gg
     j.down  = columns(down, j.first, j.cols);
     j.out   = F.part[(size_t) part].data();
     j.chips = part == peers;
+    j.parts.box = nullptr;
     j.prepare();
 }
 
@@ -541,6 +617,7 @@ static void block_send(const matrix & u, const matrix & g, int64_t n, int64_t co
     if (!S.synced) { sync(); if (S.off) return; }
     if (S.pending) { drain(); if (S.off) return; }
     const size_t vec = (size_t) (cols / QK_K) * sizeof(block_q8_K), bytes = (size_t) split_vectors(n) * vec, group = (size_t) split_group(n) * vec;
+    for (auto & p : S.peers) split_window(p.fd, n);
     split_msg msg = {};
     msg.magic = SPLIT_MAGIC; msg.kind = SPLIT_FFN; msg.type = !S.exact; msg.id = F.m->id; msg.first = u.id; msg.count = g.id; msg.n = (uint32_t) n;
     for (auto & p : S.peers) if (!split_send2(p.fd, &msg, sizeof(msg), F.act.data(), std::min(group, bytes))) { drop("send failed", p.name); return; }
@@ -593,6 +670,10 @@ static void block_finish(const ggml_tensor * up, const ggml_tensor * gate, const
 }
 
 } // namespace sse2net
+
+// for ggml-cpu.c
+extern "C" bool sse2ffn_ready(const struct ggml_tensor * up, const struct ggml_tensor * gate, const struct ggml_tensor * down, const struct ggml_tensor * x);
+extern "C" void sse2ffn_compute(const struct ggml_compute_params * params, const struct ggml_tensor * up, const struct ggml_tensor * gate, const struct ggml_tensor * down, const struct ggml_tensor * x, struct ggml_tensor * dst);
 
 extern "C" bool sse2ffn_ready(const struct ggml_tensor * up, const struct ggml_tensor * gate, const struct ggml_tensor * down, const struct ggml_tensor * x) {
     return sse2net::block_ready(up, gate, down, x);

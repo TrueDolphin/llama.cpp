@@ -2,6 +2,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
 #include <cstdlib>
+#include <cstring>
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -147,6 +148,8 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+static ggml_tensor * build_split_all(const llm_graph_context & g, const llama_model & model, llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * inp_pos, ggml_tensor * wanted);
+
 std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(params);
@@ -172,8 +175,14 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    ggml_tensor * all = build_split_all(*this, model, inp, inpL, inp_pos, crop_before_nextn(inp_out_ids) ? inp_out_ids : nullptr);
+    if (all) {
+        inpL = crop_before_nextn(inp_out_ids) ? ggml_get_rows(ctx0, all, inp_out_ids) : all;
+        cb(inpL, "l_out", n_layer - 1);
+    }
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = all ? n_layer : 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -300,6 +309,49 @@ ggml_tensor * llama_model_qwen35::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated_silu);
 }
 
+// whether a whole layer in one op may use these matrices: it knows neither rotated inputs nor extra scales
+static bool plain_weights(const llm_graph_context & g, std::initializer_list<const ggml_tensor *> weights) {
+    for (const ggml_tensor * w : weights) {
+        if (w && ((g.hdmd && g.hdmd->rot.count(w)) || g.get_weight_scale(w) || g.get_input_scale(w))) {
+            static bool said = false;
+            if (!said) {
+                LLAMA_LOG_WARN("%s: layers are not shared as a whole: %s has a rotated input or an extra scale\n", __func__, w->name);
+            }
+            said = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+// an attention layer as other machines need to know it; false if it can't be shared as a whole
+static bool split_attn_parts(
+        const llm_graph_context & g,
+        const llama_layer       & layer,
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor *             rope,
+        float                     kq_scale,
+        int                       il,
+        ggml_split_attn_layer   & parts) {
+    const ggml_split_dnet * split = llama_split_dnet();
+    const auto * mctx_cur = inp->mctx;
+    ggml_tensor * keys   = mctx_cur->get_k(g.ctx0, il)->view_src;
+    ggml_tensor * values = mctx_cur->get_v(g.ctx0, il)->view_src;
+    ggml_tensor * mask   = inp->self_attn_mask.raw;
+    const bool plain = g.cparams.causal_attn && g.cparams.flash_attn && !g.cparams.training && g.loras->empty() && mask && !inp->self_attn_mask.rows &&
+        !inp->self_k_rot[il] && !inp->self_v_rot[il] && !mctx_cur->get_k_scale(il) && !mctx_cur->get_v_scale(il) &&
+        layer.wq && layer.wk && layer.wv && !layer.wqkv && !layer.wq_b && !layer.wk_b && !layer.wv_b &&
+        plain_weights(g, { layer.wq, layer.wk, layer.wv, layer.wo });
+    if (!plain) {
+        split->attn_changed(keys);
+        return false;
+    }
+    parts = {
+        layer.wq, layer.wk, layer.wv, layer.attn_q_norm, layer.attn_k_norm, layer.wo, rope, keys, values, g.n_head, g.n_head_kv, g.hparams.f_norm_rms_eps, kq_scale,
+    };
+    return true;
+}
+
 // the whole attention layer in one op when other machines help with it, or null; wanted: the tokens whose output is needed, null = all
 static ggml_tensor * build_split_attn(
         const llm_graph_context & g,
@@ -312,27 +364,101 @@ static ggml_tensor * build_split_attn(
         float                     kq_scale,
         int                       il) {
     const ggml_split_dnet * split = llama_split_dnet();
-    if (!split) {
+    ggml_split_attn_layer parts;
+    if (!split || !split_attn_parts(g, layer, inp, rope, kq_scale, il, parts)) {
         return nullptr;
     }
-    const auto * mctx_cur = inp->mctx;
-    ggml_tensor * keys   = mctx_cur->get_k(g.ctx0, il)->view_src;
-    ggml_tensor * values = mctx_cur->get_v(g.ctx0, il)->view_src;
-    ggml_tensor * mask   = inp->self_attn_mask.raw;
-    const bool plain = g.cparams.causal_attn && g.cparams.flash_attn && !g.cparams.training && g.loras->empty() && mask && !inp->self_attn_mask.rows &&
-        !inp->self_k_rot[il] && !inp->self_v_rot[il] && !mctx_cur->get_k_scale(il) && !mctx_cur->get_v_scale(il) &&
-        layer.wq && layer.wk && layer.wv && !layer.wqkv && !layer.wq_b && !layer.wk_b && !layer.wv_b;
-    if (!plain) {
-        split->attn_changed(keys);
-        return nullptr;
-    }
-    const ggml_split_attn_layer parts = {
-        layer.wq, layer.wk, layer.wv, layer.attn_q_norm, layer.attn_k_norm, layer.wo, rope, keys, values, g.n_head, g.n_head_kv, g.hparams.f_norm_rms_eps, kq_scale,
-    };
-    ggml_tensor * out = split->attn_build(g.ctx0, &parts, cur, inp_pos, inp->get_k_idxs(), mask, wanted);
+    ggml_tensor * out = split->attn_build(g.ctx0, &parts, cur, inp_pos, inp->get_k_idxs(), inp->self_attn_mask.raw, wanted);
     if (out) {
         // the input this op doesn't need still gets memory, it is filled in for every graph
         ggml_build_forward_expand(g.gf, inp->get_v_idxs());
+    }
+    return out;
+}
+
+// a delta-net layer as other machines need to know it; false if it can't be shared as a whole
+static bool split_dnet_parts(
+        const llm_graph_context & g,
+        const llama_layer       & layer,
+        llm_graph_input_rs *      inp,
+        int                       il,
+        ggml_split_dnet_layer   & parts) {
+    const auto * mctx_cur = inp->mctx;
+    const int64_t n_heads = g.hparams.ssm_dt_rank;
+    if (g.ubatch.n_seqs != 1 || mctx_cur->get_n_rs() != 1 || g.hparams.ssm_d_state != g.hparams.ssm_d_inner / n_heads || g.hparams.ssm_n_group != n_heads || !g.loras->empty() ||
+        !plain_weights(g, { layer.wqkv_z, layer.wqkv, layer.wqkv_gate, layer.ssm_out, layer.ssm_alpha, layer.ssm_beta, layer.ssm_beta_alpha_cat })) {
+        return false;
+    }
+    const bool replay = g.cparams.rs_replay;
+    parts = {
+        layer.wqkv_z ? layer.wqkv_z : layer.wqkv, layer.wqkv_z ? nullptr : layer.wqkv_gate, layer.ssm_conv1d, layer.ssm_norm, layer.ssm_out,
+        layer.ssm_alpha, layer.ssm_beta, layer.ssm_dt, layer.ssm_a,
+        mctx_cur->get_r_l(il), mctx_cur->get_s_l(il),
+        replay ? mctx_cur->get_spk_l(il) : nullptr, replay ? mctx_cur->get_spv_l(il) : nullptr, replay ? mctx_cur->get_spgb_l(il) : nullptr,
+        n_heads, g.hparams.f_norm_rms_eps,
+    };
+    return true;
+}
+
+// inputs that the shared delta-net op doesn't need still get memory, they are filled in for every graph
+static void keep_inputs(const llm_graph_context & g, llm_graph_input_rs * inp) {
+    ggml_build_forward_expand(g.gf, inp->s_copy);
+    if (g.cparams.rs_replay) {
+        ggml_build_forward_expand(g.gf, inp->rep_n);
+        ggml_build_forward_expand(g.gf, inp->rep_cols);
+    }
+}
+
+// all layers in one op when other machines help and there are only a few tokens, or null; wanted: as for build_split_attn, for the last layer
+static ggml_tensor * build_split_all(
+        const llm_graph_context    & g,
+        const llama_model          & model,
+        llm_graph_input_mem_hybrid * inp,
+        ggml_tensor *                cur,
+        ggml_tensor *                inp_pos,
+        ggml_tensor *                wanted) {
+    const ggml_split_dnet * split = llama_split_dnet();
+    if (!split || !g.loras->empty()) {
+        return nullptr;
+    }
+    for (const bool asked : g.cparams.embeddings_layer_inp) {
+        if (asked) {
+            return nullptr;
+        }
+    }
+    std::vector<ggml_split_layer>      layers(g.n_layer);
+    std::vector<ggml_split_dnet_layer> dnets(g.n_layer);
+    std::vector<ggml_split_attn_layer> attns(g.n_layer);
+    const int64_t n_embd_head = g.hparams.n_embd_head_v();
+    const float   kq_scale    = g.hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : g.hparams.f_attention_scale;
+    ggml_tensor * rope = nullptr;
+    for (int il = 0; il < g.n_layer; ++il) {
+        const auto & layer = model.layers[il];
+        const bool recr = g.hparams.is_recr(il);
+        if (g.cvec && g.cvec->tensor_for(il)) {
+            return nullptr;
+        }
+        if (!recr && !rope) { // only for its settings, which are the same in all layers
+            rope = g.build_rope(ggml_new_tensor_3d(g.ctx0, GGML_TYPE_F32, n_embd_head, g.n_head_kv, g.n_tokens), inp_pos, il);
+        }
+        if (recr ? !split_dnet_parts(g, layer, inp->get_recr(), il, dnets[il]) : !split_attn_parts(g, layer, inp->get_attn(), rope, kq_scale, il, attns[il])) {
+            return nullptr;
+        }
+        if (!plain_weights(g, { layer.ffn_up, layer.ffn_gate, layer.ffn_down })) {
+            return nullptr;
+        }
+        layers[il] = { recr ? &dnets[il] : nullptr, recr ? nullptr : &attns[il], layer.attn_norm, layer.attn_post_norm, layer.ffn_up, layer.ffn_gate, layer.ffn_down };
+    }
+    if (!rope) {
+        return nullptr;
+    }
+    llm_graph_input_rs * rs = inp->get_recr();
+    ggml_tensor * out = split->all_build(g.ctx0, layers.data(), g.n_layer, cur, inp_pos, inp->get_attn()->get_k_idxs(), inp->get_attn()->self_attn_mask.raw, wanted,
+        g.cparams.rs_replay ? rs->rep_n : nullptr, rs->mctx->get_rs_z() >= 0, nullptr);
+    if (out) {
+        ggml_build_forward_expand(g.gf, out);
+        ggml_build_forward_expand(g.gf, inp->get_attn()->get_v_idxs());
+        keep_inputs(g, rs);
     }
     return out;
 }
@@ -479,22 +605,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     // the rest of the layer in one op when other machines help with it
     const ggml_split_dnet * split = llama_split_dnet();
-    if (split && n_seqs == 1 && mctx_cur->get_n_rs() == 1 && head_k_dim == head_v_dim && num_k_heads == num_v_heads && loras->empty()) {
-        const bool replay = cparams.rs_replay;
-        const ggml_split_dnet_layer layer = {
-            model.layers[il].wqkv_z ? model.layers[il].wqkv_z : model.layers[il].wqkv, model.layers[il].wqkv_z ? nullptr : model.layers[il].wqkv_gate, model.layers[il].ssm_conv1d, model.layers[il].ssm_norm, model.layers[il].ssm_out,
-            model.layers[il].ssm_alpha, model.layers[il].ssm_beta, model.layers[il].ssm_dt, model.layers[il].ssm_a,
-            mctx_cur->get_r_l(il), mctx_cur->get_s_l(il),
-            replay ? mctx_cur->get_spk_l(il) : nullptr, replay ? mctx_cur->get_spv_l(il) : nullptr, replay ? mctx_cur->get_spgb_l(il) : nullptr,
-            num_v_heads, hparams.f_norm_rms_eps,
-        };
-        if (ggml_tensor * out = split->build(ctx0, &layer, cur, gate, beta, replay ? inp->rep_n : nullptr, mctx_cur->get_rs_z() >= 0)) {
-            // the inputs this op doesn't need still get memory, they are filled in for every graph
-            ggml_build_forward_expand(gf, inp->s_copy);
-            if (replay) {
-                ggml_build_forward_expand(gf, inp->rep_n);
-                ggml_build_forward_expand(gf, inp->rep_cols);
-            }
+    ggml_split_dnet_layer layer;
+    if (split && split_dnet_parts(*this, model.layers[il], inp, il, layer)) {
+        if (ggml_tensor * out = split->build(ctx0, &layer, cur, gate, beta, cparams.rs_replay ? inp->rep_n : nullptr, mctx_cur->get_rs_z() >= 0)) {
+            keep_inputs(*this, inp);
             cb(out, "linear_attn_out", il);
             return out;
         }
@@ -598,6 +712,78 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
 }
 
 // LLM_GRAPH_TYPE_DECODER_MTP draft head for Qwen3.5/3.6 dense series
+// true if every output goes to a backend sampler that starts by picking the highest scores
+static bool only_top_k(const llm_graph_context & g) {
+    for (uint32_t i = 0; i < g.ubatch.n_tokens; ++i) {
+        for (int32_t j = 0; g.ubatch.output[i] && j < g.ubatch.n_seq_id[i]; ++j) {
+            if (g.samplers.find(g.ubatch.seq_id[i][j]) == g.samplers.end()) {
+                return false;
+            }
+        }
+    }
+    for (const auto & [id, chain] : g.samplers) {
+        const llama_sampler * first = llama_sampler_chain_get(chain, 0);
+        if (!first || !strstr(llama_sampler_name(first), "top-k")) {
+            return false;
+        }
+    }
+    return !g.samplers.empty();
+}
+
+// how many of the highest scores those samplers can ask for, or 0 if more than most
+static int top_k_most(const llm_graph_context & g, int most) {
+    size_t k = 1;
+    for (const auto & [id, chain] : g.samplers) {
+        std::vector<llama_token_data> all((size_t) most + 1);
+        llama_token_data_array tokens = { all.data(), all.size(), -1, false };
+        llama_sampler_apply(llama_sampler_chain_get(chain, 0), &tokens);
+        k = std::max(k, tokens.size);
+    }
+    return k > (size_t) most ? 0 : (int) k;
+}
+
+// everything after the concatenation in one op when other machines help and there are only a few tokens
+static bool build_split_mtp(const llm_graph_context & g, const llama_model & model, llm_graph_input_attn_kv * inp_attn, ggml_tensor * concat, ggml_tensor * inp_pos, ggml_tensor * inp_out_ids) {
+    const ggml_split_dnet * split = llama_split_dnet();
+    const int il = g.hparams.n_layer();
+    const auto & layer = model.layers[il];
+    ggml_tensor * norm = layer.nextn.shared_head_norm ? layer.nextn.shared_head_norm : model.output_norm;
+    ggml_tensor * head = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+    if (!split || !norm || !head || !model.d2t || g.cparams.training) {
+        return false;
+    }
+    const int  top   = 64; // more than any sampler of guesses looks at
+    const bool ready = only_top_k(g) && top_k_most(g, top) > 0 && (!g.cparams.embeddings_nextn || g.cparams.embeddings_nextn_masked);
+    const int64_t n_embd_head = g.hparams.n_embd_head_v();
+    const float   kq_scale    = g.hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : g.hparams.f_attention_scale;
+    ggml_tensor * rope = g.build_rope(ggml_new_tensor_3d(g.ctx0, GGML_TYPE_F32, n_embd_head, g.n_head_kv, g.n_tokens), inp_pos, il); // only for its settings
+    ggml_split_attn_layer attn;
+    if (!split_attn_parts(g, layer, inp_attn, rope, kq_scale, il, attn) || !plain_weights(g, { layer.nextn.eh_proj, layer.ffn_up, layer.ffn_gate, layer.ffn_down, head })) {
+        return false;
+    }
+    const ggml_split_layer one  = { nullptr, &attn, layer.attn_norm, layer.attn_post_norm, layer.ffn_up, layer.ffn_gate, layer.ffn_down };
+    const ggml_split_ends  ends = { layer.nextn.eh_proj, norm, head, model.d2t, top };
+    ggml_tensor * out = split->all_build(g.ctx0, &one, 1, concat, inp_pos, inp_attn->get_k_idxs(), inp_attn->self_attn_mask.raw, inp_out_ids, nullptr, false, &ends);
+    if (!out || !ready) { // without its sampler only the preparations are made, so that the first guess doesn't have to wait for them
+        return false;
+    }
+    g.cb(out, "mtp_all", il);
+    ggml_build_forward_expand(g.gf, out);
+    ggml_build_forward_expand(g.gf, inp_attn->get_v_idxs());
+    if (g.n_outputs == 0) {
+        return true;
+    }
+    const size_t scores = (size_t) (g.n_outputs * g.n_embd) * sizeof(float), ids = scores + (size_t) (g.n_outputs * top) * sizeof(float);
+    g.res->t_h_nextn    = ggml_view_2d(g.ctx0, out, g.n_embd, g.n_outputs, out->nb[1], 0);
+    g.res->t_logits     = ggml_view_2d(g.ctx0, out, top, g.n_outputs, top * sizeof(float), scores);
+    g.res->t_logits_ids = ggml_view_2d(g.ctx0, out, top, g.n_outputs, top * sizeof(float), ids);
+    g.res->t_logits_ids->type = GGML_TYPE_I32; // the op puts whole numbers there
+    g.cb(g.res->t_h_nextn, "h_nextn", -1);
+    g.cb(g.res->t_logits,  "result_output", -1);
+    ggml_build_forward_expand(g.gf, g.res->t_h_nextn);
+    return true;
+}
+
 llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "QWEN35 MTP requires n_layer_nextn > 0");
@@ -666,6 +852,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     ggml_tensor * concat = ggml_concat(ctx0, e_norm, h_norm, /*dim=*/ 0);
     cb(concat, "mtp_concat", il);
+
+    if (build_split_mtp(*this, model, inp_attn, concat, inp_pos, inp_out_ids)) {
+        return;
+    }
 
     ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, concat);
     cb(cur, "mtp_eh_proj", il);
@@ -780,7 +970,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 
-    if (model.d2t) {
+    if (model.d2t && model.d2t->type == GGML_TYPE_I32 && only_top_k(*this)) {
+        res->t_logits_ids = model.d2t; // picking from the few scored tokens is enough
+    } else if (model.d2t) {
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];
         const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();

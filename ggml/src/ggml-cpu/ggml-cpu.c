@@ -3322,6 +3322,7 @@ static int ggml_cpu_try_fuse_ops(
             if (b->op == GGML_OP_MUL_MAT && b->src[1] == node->src[1] && glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
                 ((glu->src[0] == node && glu->src[1] == b) || (glu->src[0] == b && glu->src[1] == node)) &&
                 out->op == GGML_OP_MUL_MAT && out->src[1] == glu && (out->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                !node->src[2] && !b->src[2] && !out->src[2] && // a weight scale would be left out
                 ggml_node_has_n_uses(cgraph, at[0], 1) && ggml_node_has_n_uses(cgraph, at[1], 1) && ggml_node_has_n_uses(cgraph, at[2], 1)) {
                 const struct ggml_tensor * gate = glu->src[0]->src[0], * up = glu->src[1]->src[0];
                 if (sse2ffn_ready(up, gate, out->src[0], node->src[1])) {

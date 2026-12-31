@@ -19,6 +19,18 @@ struct ggml_split_attn_layer {
     float   eps, scale;
 };
 
+struct ggml_split_layer { // one layer of a model: normalise, dnet or attn, add; normalise, feed-forward block, add
+    const struct ggml_split_dnet_layer * dnet; // one of these two is null
+    const struct ggml_split_attn_layer * attn;
+    const struct ggml_tensor * norm, * ffn_norm, * up, * gate, * down;
+};
+
+struct ggml_split_ends { // around those layers: input * x comes first; the result is normalised and its best scores under output are picked
+    const struct ggml_tensor * input, * norm, * output;
+    const struct ggml_tensor * ids; // I32: what each row of output stands for
+    int top;
+};
+
 struct ggml_split_dnet {
     // one op for the whole layer, or null if it has to be computed the usual way
     // gate, beta: [1, heads, tokens], left out of the graph if the op can compute them from the small weights; n_rep: how many pending tokens to keep, or null without undo; clear: start from an empty state
@@ -34,4 +46,10 @@ struct ggml_split_dnet {
         struct ggml_tensor * pos, struct ggml_tensor * cells, struct ggml_tensor * mask, struct ggml_tensor * want);
     void (*attn_changed)(const struct ggml_tensor * keys); // when the cache is written any other way
     void (*attn_release)(const struct ggml_tensor * keys); // before the cache is freed
+
+    // all layers for a few tokens in one op, in which the machines exchange directly, or null; arguments as above.
+    // want: only these tokens go through the last feed-forward block. The output has a column for every token.
+    // with ends (which needs want), it has the normalised result of the wanted tokens instead, then for all of them the best scores, then the ids of those (I32), [wanted][top] each
+    struct ggml_tensor * (*all_build)(struct ggml_context * ctx, const struct ggml_split_layer * layers, int n_layers, struct ggml_tensor * x,
+        struct ggml_tensor * pos, struct ggml_tensor * cells, struct ggml_tensor * mask, struct ggml_tensor * want, struct ggml_tensor * n_rep, bool clear, const struct ggml_split_ends * ends);
 };

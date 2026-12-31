@@ -1,9 +1,9 @@
-// Delta-net step (GGML_OP_GATED_DELTA_NET) one state row at a time, for x86 with SSE3 and no AVX.
+// Delta-net step (GGML_OP_GATED_DELTA_NET) one state row at a time, for x86 with SSE2 and no AVX.
 // Each row goes through all tokens in the first cache level and is written once, straight to where it is kept.
 // The sums run in the same order as ggml's own loops, so every bit of the result is the same.
 
 #pragma once
-#include <pmmintrin.h>
+#include <emmintrin.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -17,11 +17,11 @@ struct sse2gdn_token {
     float g, beta;
 };
 
-// adds 8 partial sums in the order of GGML_F32x4_REDUCE
+// adds 8 partial sums in the order of GGML_F32x4_REDUCE: the last four as (0+1) + (2+3)
 #define SSE2GDN_REDUCE(res) do { \
     s0 = _mm_add_ps(s0, s4); s1 = _mm_add_ps(s1, s5); s2 = _mm_add_ps(s2, s6); s3 = _mm_add_ps(s3, s7); \
     s0 = _mm_add_ps(s0, s2); s1 = _mm_add_ps(s1, s3); s0 = _mm_add_ps(s0, s1); \
-    s0 = _mm_hadd_ps(s0, s0); res = _mm_cvtss_f32(_mm_hadd_ps(s0, s0)); } while (0)
+    s0 = _mm_add_ps(s0, _mm_shuffle_ps(s0, s0, 0xB1)); res = _mm_cvtss_f32(_mm_add_ss(s0, _mm_movehl_ps(s0, s0))); } while (0)
 #define SSE2GDN_ZERO __m128 s0 = _mm_setzero_ps(), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0
 
 // out = in * g, returns the dot product of out and k

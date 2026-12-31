@@ -1158,6 +1158,10 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // The same scores as a list in order of the tokens, if only some tokens have a real score; all others have the score `other`.
+    // Returns NULL if there is a full row, also after llama_get_logits_ith() was used on this output.
+    LLAMA_API const llama_token_data * llama_get_logits_list_ith(struct llama_context * ctx, int32_t i, size_t * n, float * other);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

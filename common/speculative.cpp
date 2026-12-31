@@ -173,6 +173,49 @@ bool common_speculative_are_compatible(
 
 using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
 
+// how long passes take, for all drafters (LLAMA_SPEC_PAY=1, one sequence only); ms from the end of common_speculative_draft() to accept()
+struct common_speculative_clock {
+    bool on  = getenv("LLAMA_SPEC_PAY") && atoi(getenv("LLAMA_SPEC_PAY")) != 0;
+    bool log = getenv("LLAMA_SPEC_LOG") != nullptr;
+
+    bool  open   = false;  // a pass is being timed
+    bool  copied = false;  // its guesses come from repeated text
+    int   given  = 0;      // guesses in it
+    llama_pos pos = -1;    // where it started
+    int64_t t_beg = 0, t_end = 0; // of common_speculative_draft()
+
+    float ms = 0;          // the pass that ended last
+    float rest_ms = 0, rest_tokens = 0; // about the last 10 rounds without copied guesses, time spent guessing included
+
+    struct { float ms = 0; int n = 0; } pass[65]; // running averages by number of guesses
+
+    void start(llama_pos pos0, int n_given, bool from_text) {
+        if (!on) { return; }
+        open = true; pos = pos0; given = n_given; copied = from_text;
+        t_end = ggml_time_us();
+    }
+
+    void stop(int n_accepted) {
+        if (!on || !open) { return; }
+        open = false;
+        ms = (ggml_time_us() - t_end) / 1000.0f;
+        // average of about the last 10; the first pass of a kind also sets things up, so it doesn't count
+        auto & p = pass[std::min(given, 64)];
+        if (p.n++ > 0) { p.ms += (ms - p.ms) / std::min(p.n - 1, 10); }
+        if (!copied) {
+            rest_ms     = 0.9f * rest_ms     + (t_end - t_beg) / 1000.0f + ms;
+            rest_tokens = 0.9f * rest_tokens + 1 + n_accepted;
+        }
+        if (log) { fprintf(stderr, "pay: given %d right %d in %.0f ms, plain %.0f ms, average of this size %.0f ms\n", given, n_accepted, ms, pass[0].ms, p.ms); }
+    }
+
+    // ms per token without copied guesses, 0 = not known yet
+    float per_token() const {
+        const float plain = pass[0].ms, rest = rest_tokens > 3 ? rest_ms / rest_tokens : 0;
+        return plain > 0 && rest > 0 ? std::min(plain, rest) : std::max(plain, rest);
+    }
+};
+
 // state of an implementation of speculative decoding
 //
 // each implementation has a unique type and a state that is implementation-specific
@@ -182,6 +225,8 @@ struct common_speculative_impl {
 
     uint32_t n_seq;
     int32_t n_max; // maximum draft length after implementation-specific limits
+
+    common_speculative_clock * clock = nullptr; // shared by all implementations, set by common_speculative_init()
 
     size_t n_call_begin  = 0; // number of times this implementation was called for refresh.
     size_t n_call_draft  = 0; // number of times this implementation was called for generation.
@@ -212,6 +257,9 @@ struct common_speculative_impl {
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+
+    // before the draft context is saved, shifted or left alone: brings it up to date
+    virtual bool flush() { return true; }
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
@@ -2010,6 +2058,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // right tokens the draft layer has not read yet, with the target's h rows before them: they go through it together with the
+    // first guess, which saves a pass per round. Only with one sequence and one head
+    struct later_token { llama_token id; llama_pos pos; std::vector<float> h; };
+    static constexpr size_t MAX_LATER = 31;
+    std::vector<later_token> later;
+    llama_pos later_from = 0; // position of the first token of the last batch
+    bool      may_wait   = false;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2085,6 +2141,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
 
+        may_wait = n_seq == 1 && !is_mem_shared && !chain_heads && !(getenv("LLAMA_SPEC_WAIT") && atoi(getenv("LLAMA_SPEC_WAIT")) == 0);
+
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
@@ -2118,7 +2176,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
-        pay.saved = 50; pay.wait = 4; pay.skipped = 0; pay.open = false; // the last answer says little about this one
+        pay = {}; // the last answer says little about this one
 
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
@@ -2127,6 +2185,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (N <= 0) {
             return;
         }
+        flush();
 
         auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
@@ -2138,6 +2197,58 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     "Drafts may degrade.\n",
                     (int) pos_max, N - 1);
         }
+    }
+
+    // positions from pos on were undone
+    void later_undo(llama_pos pos) {
+        while (!later.empty() && later.back().pos >= pos) { later.pop_back(); }
+    }
+
+    void later_add() {
+        for (const auto & t : later) {
+            batch.set_embd_state(batch.add(t.id, t.pos, 0, false), { t.h.data(), 1, (size_t) n_embd });
+        }
+    }
+
+    bool flush() override {
+        if (later.empty()) {
+            return true;
+        }
+        batch.clear();
+        later_add();
+        const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (rc != 0) {
+            SPC_ERR("llama_process(ctx_dft) failed rc=%d (pos=%d)\n", (int) rc, (int) later[0].pos);
+        }
+        later.clear();
+        return rc == 0;
+    }
+
+    // keeps a batch of generated tokens for the next guess, false if it can't wait
+    bool process_later(const common_batch & batch_in) {
+        const size_t n = (size_t) batch_in.size();
+        later_from = batch_in.tokens[0].pos[0];
+        later_undo(later_from);
+        const bool wait = n <= MAX_LATER && std::all_of(batch_in.tokens.begin(), batch_in.tokens.end(),
+                [](const common_batch::token & t) { return t.output && t.id != LLAMA_TOKEN_NULL; });
+        if (!wait || later.size() + n > MAX_LATER) {
+            flush();
+        }
+        if (!wait) {
+            return false;
+        }
+        for (size_t k = 0; k < n; ++k) {
+            later.push_back({ batch_in.tokens[k].id, batch_in.tokens[k].pos[0], pending_h[0] });
+            if (k == 0) {
+                continue;
+            }
+            if (dev_rows) {
+                llama_get_embeddings_nextn_rows(params.ctx_tgt, (int32_t) k - 1, 1, later.back().h.data());
+            } else {
+                std::memcpy(later.back().h.data(), llama_get_embeddings_nextn(params.ctx_tgt) + (k - 1) * n_embd, (size_t) n_embd * sizeof(float));
+            }
+        }
+        return true;
     }
 
     bool process(const common_batch & batch_in) override {
@@ -2172,7 +2283,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        if (!is_mem_shared) {
+        if (!is_mem_shared && !(may_wait && process_later(batch_in))) {
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
@@ -2287,60 +2398,49 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
-    // does guessing pay? all times in ms, measured from the end of draft() to accept()
+    // does guessing pay? all times in ms
     struct pay_state {
-        bool  on    = getenv("LLAMA_SPEC_PAY") && atoi(getenv("LLAMA_SPEC_PAY")) != 0;
-        bool  log   = getenv("LLAMA_SPEC_LOG") != nullptr;
-        bool  open  = false;  // draft() ran for the round that is now being checked
-        bool  tried = false;  // it asked the draft layer
-        int   given = 0;      // guesses handed over
-        int   skipped = 0;    // tokens since the last try
-        int   wait    = 4;    // while trying costs more than it saves: tokens between tries, doubled up to 16 by every try that loses
-        llama_pos pos = -1;   // where the round started
-        int   n_one = 0, n_round = 0;
-        float t_one = 0, t_round = 0, t_guess = 0; // plain pass, pass that checks n_max guesses, time spent guessing this round
-        float saved = 50;     // running average of the time a try saves, starts with some credit
-        int64_t t_end = 0;
-
-        // tokens a round must give to be worth its checking time; the measured ratio counts for more as samples come in
-        float needed() const {
-            const int n = std::max(0, std::min(n_one, n_round) - 1);
-            return n > 0 ? std::min(3.5f, (4 * 2.3f + n * t_round / t_one) / (4 + n)) : 2.3f;
-        }
-
-        void done(int n_accepted, int n_max) {
-            if (!on || !open) { return; }
-            open = false;
-            const float ms = (ggml_time_us() - t_end) / 1000.0f;
-            // average of about the last 10; the first pass of a kind also sets things up, so it doesn't count
-            const auto avg = [ms](float & v, int & n) { if (n++ > 0) { v += (ms - v) / std::min(n - 1, 10); } };
-            if (given == 0)     { avg(t_one,   n_one); }
-            if (given == n_max) { avg(t_round, n_round); }
-            if (tried && t_one > 0) {
-                const float gain = (given > 0 ? (1 + n_accepted) * t_one - ms : 0.0f) - t_guess;
-                saved = 0.95f * saved + 0.05f * gain;
-                wait  = saved >= 0 || gain > 0 ? 4 : std::min(2 * wait, 16);
-            }
-            if (log) { fprintf(stderr, "pay: given %d right %d in %.0f ms, plain %.0f ms, round %.0f ms, saved %.0f ms\n", given, n_accepted, ms, t_one, t_round, saved); }
-        }
+        bool  open    = false; // draft() ran and its result has not been counted yet
+        bool  tried   = false; // it asked the draft layer
+        int   given   = 0;     // guesses handed over
+        int   skipped = 0;     // tokens since the last try
+        int   wait    = 4;     // while trying costs more than it saves: tokens between tries, doubled up to 16 by every try that loses
+        float t_guess = 0;     // time spent guessing this round
+        float saved   = 50;    // running average of the time a try saves, starts with some credit
     } pay;
 
+    // tokens a round must give to be worth its checking time; the measured ratio counts for more as samples come in
+    float pay_needed() const {
+        const auto & one = clock->pass[0], & round = clock->pass[std::min(params.n_max, 64)];
+        const int n = std::max(0, std::min(one.n, round.n) - 1);
+        return n > 0 ? std::min(3.5f, (4 * 2.3f + n * round.ms / one.ms) / (4 + n)) : 2.3f;
+    }
+
+    void pay_done(int n_accepted) {
+        if (!pay.open) { return; }
+        pay.open = false;
+        const float t_one = clock->pass[0].ms;
+        if (pay.tried && t_one > 0) {
+            const float gain = (pay.given > 0 ? (1 + n_accepted) * t_one - clock->ms : 0.0f) - pay.t_guess;
+            pay.saved = 0.95f * pay.saved + 0.05f * gain;
+            pay.wait  = pay.saved >= 0 || gain > 0 ? 4 : std::min(2 * pay.wait, 16);
+            if (clock->log) { fprintf(stderr, "pay: draft layer saved %.0f ms, on average %.0f ms\n", gain, pay.saved); }
+        }
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
-        if (!pay.on || n_seq != 1 || !dparams[0].drafting) {
+        if (!clock->on || !dparams[0].drafting) {
             draft_all(dparams);
             return;
         }
-        // llama-server calls accept() only for rounds with guesses: a plain pass has ended when the next token asks for guesses
-        if (pay.open && pay.given == 0 && dparams[0].pos0 == pay.pos + 1) { pay.done(0, params.n_max); }
+        if (pay.given == 0) { pay_done(0); } // a try without a result only cost the guessing
         const int64_t t0 = ggml_time_us();
-        pay.pos   = dparams[0].pos0;
         pay.tried = pay.saved >= 0 || ++pay.skipped >= pay.wait;
         if (pay.tried) {
             pay.skipped = 0;
             draft_all(dparams);
         }
-        pay.t_end   = ggml_time_us();
-        pay.t_guess = (pay.t_end - t0) / 1000.0f;
+        pay.t_guess = (ggml_time_us() - t0) / 1000.0f;
         pay.given   = (int) dparams[0].result->size();
         pay.open    = true;
     }
@@ -2378,6 +2478,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
+            later_undo(dp.pos0);
+            later_add();
+
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
 
@@ -2414,6 +2517,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
             }
+            later.clear();
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
             // new token (the KV already holds the prefix), while chained heads re-add the
@@ -2441,11 +2545,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                if (pay.on && n_seq == 1) {
+                if (clock->on) {
                     all_right *= cur_p->data[0].p;
                     expected  += all_right;
                     // give up as soon as even certain further guesses would not make the round pay
-                    if (expected + all_right * (params.n_max - i - 1) < pay.needed()) {
+                    if (expected + all_right * (params.n_max - i - 1) < pay_needed()) {
                         dparams[seq_id].result->clear();
                         drafting[seq_id] = false;
                         n_drafting--;
@@ -2525,12 +2629,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
-        pay.done(n_accepted, params.n_max);
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!is_other && pay.given > 0) { pay_done(n_accepted); }
 
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+
+        later_undo(later_from + n_accepted + 1);
 
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {
@@ -2580,6 +2686,14 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // shared across all sequences
     common_ngram_simple_config config;
 
+    // does copying pay? tokens won against writing without it
+    struct {
+        float left    = 2; // starts with some credit; below 0 only one match in 'wait' is tried
+        int   wait    = 2; // doubled up to 16 by every try that loses
+        int   skipped = 0; // matches since the last try
+        int   given   = 0; // guesses handed over for the round that is now being checked
+    } pay;
+
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
             common_ngram_simple_config config)
@@ -2593,7 +2707,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     }
 
     void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+        pay = {}; // the last answer says little about this one
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -2611,11 +2725,31 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             }
 
             *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            pay.given = 0;
+            if (!clock->on || dp.result->empty()) {
+                continue;
+            }
+
+            if (pay.left < 0 && ++pay.skipped < pay.wait) {
+                dp.result->clear();
+                continue;
+            }
+            pay.skipped = 0;
+            pay.given = (int) dp.result->size();
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id /*seq_id*/, uint16_t n_accepted, bool is_other) override {
+        const float per_token = clock->per_token();
+        if (is_other || pay.given == 0 || per_token <= 0) {
+            return;
+        }
+        // a wrong pass of 16 loses about four tokens: one stops copying at the start of an answer, three in a row in the middle of an edit
+        const float won = 1 + n_accepted - clock->ms / per_token;
+        pay.left = std::max(-4.0f, std::min(pay.left + won, 8.0f));
+        pay.wait = pay.left >= 0 || won > 0 ? 2 : std::min(2 * pay.wait, 16);
+        if (clock->log) { fprintf(stderr, "pay: copied text won %.1f tokens, account has %.1f\n", won, pay.left); }
+        pay.given = 0;
     }
 };
 
@@ -3006,6 +3140,8 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    common_speculative_clock clock;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3607,7 +3743,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .clock       = */ {},
     });
+
+    result->clock.on = result->clock.on && n_seq == 1;
+    for (auto & impl : result->impls) {
+        impl->clock = &result->clock;
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -3659,6 +3801,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         return;
     }
 
+    // a pass that an ended answer left open is not timed, and the speed of the last answer says little about this one
+    spec->clock.open = false;
+    spec->clock.rest_ms = spec->clock.rest_tokens = 0;
+
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
@@ -3703,6 +3849,15 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // llama-server calls accept() only for rounds with guesses: a plain pass has ended when the next token asks for guesses
+    auto & clock = spec->clock;
+    if (clock.given == 0 && dparams[0].pos0 == clock.pos + 1) {
+        clock.stop(0);
+    }
+    clock.open  = false;
+    clock.t_beg = ggml_time_us();
+    bool copied = false;
+
     for (auto & impl : spec->impls) {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
@@ -3744,6 +3899,7 @@ void common_speculative_draft(common_speculative * spec) {
 
                     // remember which implementation was used
                     spec->impl_last[seq_id] = impl.get();
+                    copied = impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
@@ -3760,6 +3916,10 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    if (clock.on) {
+        clock.start(dparams[0].pos0, (int) dparams[0].result->size(), copied);
+    }
+
     // these sequences failed to generate a draft
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         auto & dp = dparams[seq_id];
@@ -3771,6 +3931,8 @@ void common_speculative_draft(common_speculative * spec) {
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    spec->clock.stop(n_accepted);
+
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
     if (impl == nullptr) {
@@ -3807,6 +3969,16 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 }
 
 // TODO: support the case of more than one speculative implementations having a state
+bool common_speculative_flush(common_speculative * spec) {
+    bool ok = true;
+    if (spec != nullptr) {
+        for (auto & impl : spec->impls) {
+            ok = impl->flush() && ok;
+        }
+    }
+    return ok;
+}
+
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
     if (spec == nullptr) {
         return false;
