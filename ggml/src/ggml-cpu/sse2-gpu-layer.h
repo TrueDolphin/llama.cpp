@@ -223,6 +223,9 @@ static bool layer_shader(const ggml_tensor * t, int & kind, int n = 4) {
 }
 
 static void layer_drop(table & o) {
+#ifdef SSE2G_DIRECT
+    direct::forget(o.four); direct::forget(o.one); direct::forget(o.two);
+#endif
     glDeleteTextures(3, o.tex);
     glDeleteBuffers(3, o.buf);
 }

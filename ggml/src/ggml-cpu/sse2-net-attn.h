@@ -5,6 +5,8 @@
 #pragma once
 #include "ggml-split-dnet.h"
 #include "sse2-attn.h"
+#include "ggml-quants.h"
+#include "quants.h"
 
 namespace sse2net {
 
@@ -12,7 +14,26 @@ struct attn {
     sse2attn::layer l;
     const ggml_tensor * out;
     std::vector<float> norms;           // of q, then of k
-    ggml_fp16_t * keys, * values;       // llama.cpp's cache: [cells][key heads][dim]
+    char * keys, * values;              // llama.cpp's cache: [cells][key heads][dim]
+    ggml_type type;                     // of its numbers: 16 bits, or 8 bits in blocks of 32 (Q8_0)
+    size_t head_bytes() const { return ggml_row_size(type, l.dim); }
+    size_t at(int64_t kv, int64_t cell) const { return (size_t) (cell * l.kv_all + kv) * head_bytes(); }
+    void put(char * to, const ggml_fp16_t * h) const {
+        if (type == GGML_TYPE_F16) { memcpy(to, h, head_bytes()); return; }
+        float x[sse2attn::MAX_DIM];
+        ggml_cpu_fp16_to_fp32(h, x, l.dim);
+        quantize_row_q8_0(x, to, l.dim);
+    }
+    void get(const char * from, float * x) const {
+        if (type == GGML_TYPE_F16) ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) from, x, l.dim);
+        else dequantize_row_q8_0((const block_q8_0 *) from, x, l.dim);
+    }
+    void get16(const char * from, ggml_fp16_t * h) const {
+        if (type == GGML_TYPE_F16) { memcpy(h, from, head_bytes()); return; }
+        float x[sse2attn::MAX_DIM];
+        get(from, x);
+        ggml_cpu_fp32_to_fp16(x, h, l.dim);
+    }
     uint32_t id, q, k, v, o;            // the layer and its matrices on the helpers
     int64_t each = 0;                   // heads per helper
     bool told = false;                  // the helpers know the layer
@@ -37,10 +58,9 @@ static trace TA = { "attention layer", { "input", "send", "q k v", "look back", 
 
 // new keys and values into llama.cpp's cache, or compared with what is there
 static void attn_save(attn & a, int64_t kv, int64_t t, const ggml_fp16_t * h) {
-    const int64_t d = a.l.dim, at = ((int64_t) A.plan.cell[t] * a.l.kv_all + kv) * d;
-    const size_t row = (size_t) d * sizeof(ggml_fp16_t);
-    memcpy(a.keys + at, h, row);
-    memcpy(a.values + at, h + d, row);
+    const size_t at = a.at(kv, A.plan.cell[t]);
+    a.put(a.keys + at, h);
+    a.put(a.values + at, h + a.l.dim);
 }
 
 static bool attn_ask(const peer & p, const attn & a, uint32_t kind, uint32_t n, uint32_t first, uint32_t count) {
@@ -89,9 +109,11 @@ static void attn_fill(attn & a, int64_t kv) {
     GGML_ASSERT(a.l.make_room(kv));
     const int64_t d = a.l.dim;
     for (int32_t c : attn_lacking(a.here[(size_t) kv])) {
-        const int64_t at = ((int64_t) c * a.l.kv_all + kv) * d;
-        ggml_cpu_fp16_to_fp32(a.keys   + at, a.l.at(kv, c),     d);
-        ggml_cpu_fp16_to_fp32(a.values + at, a.l.at(kv, c) + d, d);
+        const size_t at = a.at(kv, c);
+        float x[2 * sse2attn::MAX_DIM];
+        a.get(a.keys + at, x);
+        a.get(a.values + at, x + d);
+        a.l.put(kv, c, x);
     }
 }
 
@@ -139,7 +161,7 @@ static attn * attn_find(const ggml_split_attn_layer * b, const ggml_tensor * cel
         b->q->ne[1] != 2 * dim * all || b->k->ne[1] != dim * kv_all || b->v->ne[1] != dim * kv_all || b->k->ne[0] != b->q->ne[0] || b->v->ne[0] != b->q->ne[0] ||
         b->q_norm->ne[0] != dim || b->k_norm->ne[0] != dim || b->keys->ne[0] != dim * kv_all || !ggml_are_same_shape(b->keys, b->values)) why = "of its shape";
     else if (b->keys->ne[2] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1) why = "there is more than one sequence";
-    else if (b->keys->type != GGML_TYPE_F16 || b->values->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 || cells->type != GGML_TYPE_I64 || b->q_norm->type != GGML_TYPE_F32 || b->k_norm->type != GGML_TYPE_F32) why = "of its number types";
+    else if ((b->keys->type != GGML_TYPE_F16 && b->keys->type != GGML_TYPE_Q8_0) || b->values->type != b->keys->type || mask->type != GGML_TYPE_F16 || cells->type != GGML_TYPE_I64 || b->q_norm->type != GGML_TYPE_F32 || b->k_norm->type != GGML_TYPE_F32) why = "of its number types";
     else if (b->rope->op != GGML_OP_ROPE || b->rope->src[2] || rope[1] < 8 || rope[1] > dim || rope[1] % 8 || rope[15] != 0 || rope[2] == GGML_ROPE_TYPE_NORMAL || rope[2] == GGML_ROPE_TYPE_VISION) why = "of its positions";
     else if (held && (q->second.each[0] != q->second.each[1] || q->second.each[0] != 2 * out->second.each[0] || out->second.each[0] % dim)) why = "of how its matrices are divided";
     if (!why && !held && !(packed(b->q) && packed(b->k) && packed(b->v) && packed(b->out))) why = "of the types of its matrices";
@@ -179,7 +201,7 @@ static attn * attn_find(const ggml_split_attn_layer * b, const ggml_tensor * cel
         }
     }
     if (!a->keys || a->l.scale != b->scale || memcmp(a->l.rope, rope, sizeof(a->l.rope)) != 0) {
-        a->keys = (ggml_fp16_t *) b->keys->data; a->values = (ggml_fp16_t *) b->values->data;
+        a->keys = (char *) b->keys->data; a->values = (char *) b->values->data; a->type = b->keys->type;
         a->l.cells = size; a->l.scale = b->scale;
         memcpy(a->l.rope, rope, sizeof(a->l.rope));
         a->l.past.clear();
@@ -266,9 +288,9 @@ static void attn_ready(attn & a) {
         A.box.resize(lack.size() * (size_t) ((to - from) * 2 * d));
         ggml_fp16_t * o = A.box.data();
         for (int32_t c : lack) for (int64_t kv = from; kv < to; kv++, o += 2 * d) {
-            const int64_t at = ((int64_t) c * a.l.kv_all + kv) * d;
-            memcpy(o,     a.keys   + at, (size_t) d * sizeof(*o));
-            memcpy(o + d, a.values + at, (size_t) d * sizeof(*o));
+            const size_t at = a.at(kv, c);
+            a.get16(a.keys + at, o);
+            a.get16(a.values + at, o + d);
         }
         if (!attn_ask(S.peers[i], a, SPLIT_ATTN_PUT, (uint32_t) lack.size(), (uint32_t) from, (uint32_t) (to - from)) ||
             !split_send2(S.peers[i].fd, lack.data(), lack.size() * sizeof(int32_t), A.box.data(), A.box.size() * sizeof(ggml_fp16_t))) { drop("send failed", S.peers[i].name); return; }
@@ -384,12 +406,16 @@ static bool attn_compute(const ggml_compute_params * params, ggml_tensor * dst, 
             if (ith == 0) {
                 attn_job(a, A.other, i);
                 if (A.check) A.other.save = [&a, i](int64_t kv, int64_t t, const ggml_fp16_t * h) { // called by both threads: only counts what differs
-                    const int64_t d = a.l.dim, at = ((int64_t) A.plan.cell[t] * a.l.kv_all + kv) * d;
+                    const int64_t d = a.l.dim;
+                    const size_t at = a.at(kv, A.plan.cell[t]);
+                    ggml_fp16_t both[2 * sse2attn::MAX_DIM];
+                    a.get16(a.keys + at, both);
+                    a.get16(a.values + at, both + d);
                     static std::mutex lock;
                     std::lock_guard<std::mutex> hold(lock);
                     S.checked += 2 * d;
                     for (int64_t c = 0; c < 2 * d; c++) {
-                        const ggml_fp16_t there = c < d ? a.keys[at + c] : a.values[at + c - d];
+                        const ggml_fp16_t there = both[c];
                         if (there != h[c]) attn_differs("key or value", a, i, t, c, ggml_fp16_to_fp32(there), ggml_fp16_to_fp32(h[c]));
                     }
                 };

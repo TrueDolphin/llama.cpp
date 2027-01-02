@@ -585,7 +585,11 @@ static void serve(int fd) {
             for (int32_t c : cells) ok = ok && c >= 0 && c < l.cells;
             if (!ok) break;
             #pragma omp parallel for num_threads(2)
-            for (int64_t i = 0; i < (int64_t) m.n; i++) for (int64_t kv = 0; kv < kvs; kv++) ggml_cpu_fp16_to_fp32(h.data() + (i * kvs + kv) * 2 * d, l.at(kv0 + kv, cells[(size_t) i]), 2 * d);
+            for (int64_t i = 0; i < (int64_t) m.n; i++) for (int64_t kv = 0; kv < kvs; kv++) {
+                float x[2 * sse2attn::MAX_DIM];
+                ggml_cpu_fp16_to_fp32(h.data() + (i * kvs + kv) * 2 * d, x, 2 * d);
+                l.put(kv0 + kv, cells[(size_t) i], x);
+            }
             continue;
         }
         if (m.kind == SPLIT_ATTN) {

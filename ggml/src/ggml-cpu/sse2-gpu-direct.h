@@ -62,6 +62,7 @@ static struct {
     char * mem = nullptr;                 // io, seen from here; its first word tells the last finished job
     const float * sums = nullptr;         // out, seen from here
     int64_t used = 0;                     // recipes with numbers in io
+    std::vector<int64_t> back;            // places of dropped recipes
     std::vector<uint32_t> words;
     std::vector<drm_radeon_cs_reloc> relocs;
 } D;
@@ -144,8 +145,21 @@ static bool learn(const std::vector<recording> & tapes, recipe & r) {
         } else { if (getenv("GGML_GPU_SCORE_LOG")) fprintf(stderr, "gpu-direct: unknown buffer for %x %x\n", (unsigned) kind, (unsigned) reg); return false; }
         r.buffers.push_back({ (int) (i - from) + 1, what, b });
     }
-    if (!open(t.fd) || D.used == CONSTS) return false;
-    r.consts = AT_CONSTS + D.used++ * PAGE;
+    if (!open(t.fd)) return false;
+    if (!r.consts) {
+        static const int64_t most = getenv("GGML_GPU_PLACES") ? std::min(CONSTS, (int64_t) atoll(getenv("GGML_GPU_PLACES"))) : CONSTS; // fewer only for tests
+        if (!D.back.empty()) {
+            r.consts = D.back.back();
+            D.back.pop_back();
+        } else if (D.used < most) {
+            r.consts = AT_CONSTS + D.used++ * PAGE;
+        } else {
+            static bool told = false;
+            if (!told) fprintf(stderr, "gpu-direct: off for more matrices, all %lld places are taken\n", (long long) most);
+            told = true;
+            return false;
+        }
+    }
     if (numbers) { // they are in a buffer the driver will use for other things
         if (numbers_size <= 0 || numbers_size > PAGE) return false;
         const int64_t whole = (numbers_at + numbers_size + 4095) / 4096 * 4096;
@@ -155,6 +169,12 @@ static bool learn(const std::vector<recording> & tapes, recipe & r) {
         munmap(const_cast<char *>(p), (size_t) whole);
     }
     return r.good = true;
+}
+
+// the matrix is about to go; the chip has finished with it
+static void forget(recipe & r) {
+    if (r.consts) D.back.push_back(r.consts);
+    r = recipe();
 }
 
 // Turns every BFI_INT of a program, (a & b) | (~a & c), into MULADD_UINT24, a * b + c of whole numbers below 2^24, which no shader language offers.

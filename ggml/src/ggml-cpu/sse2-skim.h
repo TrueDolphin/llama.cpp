@@ -558,6 +558,9 @@ static table * of(const ggml_tensor * t, int64_t first, int64_t rows) {
 // the thread that uses the chip: the tables are about to go
 static void clear() {
     for (int64_t i = 0; i < many; i++) if (table * T = ALL[i].T) {
+#ifdef SSE2G_DIRECT
+        sse2g::direct::forget(T->four); sse2g::direct::forget(T->two);
+#endif
         if (T->tex[0] && sse2g::context()) { sse2g::glDeleteTextures(2, T->tex); sse2g::glDeleteBuffers(2, T->buf); }
         free(T->cheap); free(T->nums); free(T->exact);
         delete T;
