@@ -8,6 +8,8 @@ This branch makes llama.cpp faster on old x86 processors without AVX, and lets s
 
 It was built for four AMD A4-3310MX machines (2 cores, SSE3) on a gigabit network. Together they write about 14.8 tokens a second with Qwen3.5-2B Q4_K_M. With guessing on, that becomes 18 for prose, 20 for new code and 45 when editing code. They read a prompt of a few hundred tokens at 51 to 55 tokens a second. One of them managed 0.47 with the official download.
 
+One conversation can grow to 260,000 tokens, close to the model's limit, but it slows down a lot on the way. See [Long conversations](#long-conversations).
+
 It is an experiment, tested only with that model on those machines.
 
 ## Speed now
@@ -20,7 +22,38 @@ It is an experiment, tested only with that model on those machines.
 
 ![Writing speed after 34, 505 and 1,452 tokens of conversation: 14.76, 13.68 and 13.02 tokens a second with the current code, 6.89, 6.62 and 6.40 when the attention layers were first shared, 6.57, 5.73 and 4.51 with attention on the main machine only](examples/split-helper/speed-by-length.png)
 
-Long conversations slow it down only a little, because the machines also share the work of looking back over earlier text. Longer conversations have not been measured.
+Long conversations slow it down only a little, because the machines also share the work of looking back over earlier text.
+
+### Long conversations
+
+![One conversation of 260,000 tokens on four machines. Reading falls from 47 to 6.6 tokens a second, writing from 14 to 2.0. Of six hidden codes the model finds six after 16,000 tokens, five after 65,000, four after 131,000 and two or three after that. With a full-size history, reading was already down to 13 and writing to 4.9 after 32,000 tokens](examples/split-helper/long-history.png)
+
+For every new token, the 6 attention layers look back over the whole conversation. Far into a long one, that takes most of the time. With `GGML_SPLIT_PAST=8` every machine keeps that history in 8 bits instead of as 32-bit numbers, which takes a quarter of the memory and is faster to read:
+
+| Tokens in the history | Reading, full size | Reading, 8 bits | Writing, full size | Writing, 8 bits |
+|---|---|---|---|---|
+| 1,024 | 48.5 | 54.5 | 13.0 | 14.1 |
+| 8,192 | 30.7 | 43.6 | 9.6 | 11.8 |
+| 32,768 | 13.4 | 25.7 | 4.9 | 7.5 |
+
+Tokens a second, without guessing, in a small test program. The full-size numbers are from before this change.
+
+**One text of 260,352 tokens.** The model's limit is 262,144. Reading took 6 hours and 18 minutes. Four-digit codes were hidden in the text every 2,000 tokens, and at six points the model was asked for six of them:
+
+| Tokens read | Reading | Writing | Codes found |
+|---|---|---|---|
+| 16,384 | 39.0 | 10.3 | 6 of 6 |
+| 32,768 | 29.6 | 8.0 | 5 of 6 |
+| 65,536 | 19.4 | 5.6 | 5 of 6 |
+| 131,072 | 11.3 | 3.5 | 4 of 6 |
+| 196,608 | 8.4 | 2.5 | 2 of 6 |
+| 260,352 | 6.6 | 2.0 | 3 of 6 |
+
+- **It runs, but the model forgets.** Codes near the start and the end were found more often than those in the middle. Six questions per point only show the trend.
+- **The 8 bits are not the cause.** Asked for all 46 codes in the first 32,768 and 65,536 tokens, the 8-bit history and the exact 32-bit one both found 40, with the same six wrong answers.
+- **Memory:** about 3.1 KB per token on each helper instead of 12. At the end the program on the main machine used 5.2 GB.
+
+**More than the model's limit** only works by searching. A separate script, not in this branch, put 6.2 million tokens into a word index and gave the model only the passages that matched each question. It got 19 of 21 questions right, at about 40 seconds each. Without the passages it got 1 of 12.
 
 ## Install
 
@@ -90,6 +123,8 @@ export GLIBC_TUNABLES=glibc.malloc.hugetlb=1 GOMP_CPU_AFFINITY="0 1"
 
 The helpers receive their share of the model from the main machine at start.
 
+For long conversations, run `export GGML_SPLIT_PAST=8` on every helper before starting it. On the main machine, run `export GGML_SPLIT_PAST=8 LLAMA_ATTN_ROT_DISABLE=1`, add `--cache-type-k q8_0 --cache-type-v q8_0` to the `llama-server` line, and raise `-c`. The second variable turns off a rotation of llama.cpp's own that the shared layers can't follow.
+
 To guess ahead from repeated text, which suits editing, run `export LLAMA_SPEC_PAY=1` first (guess only while it saves time) and add this to the `llama-server` line:
 
 ```sh
@@ -104,9 +139,10 @@ The task graph above also used a small draft layer, with `--spec-type ngram-simp
 - `GGML_SPLIT_SKIM` finds the best scores with a coarse first pass. It has not missed a likely token in any test (see below), but there is no proof that it never will.
 - One conversation at a time (`-np 1`) and no LoRA. Otherwise the delta-net and attention layers are shared matrix by matrix, which is slower. Whole attention layers also need flash attention and a 16-bit cache, which are llama.cpp's defaults.
 - For scoring, the graphics chip handles only this model's output table (Q6_K, 2048 columns). For the layers it takes Q4_K, Q5_K and Q6_K matrices of up to 2048 columns.
-- Tested on conversations of up to about 1,550 tokens.
+- Long conversations were read with a small test program. `llama-server` itself was tested with up to 6,326 tokens of history.
+- At 260,000 tokens, memory and heat were close to the limit: 500 to 570 MB stayed free on the two helpers with 4 GB, one of which ran without `GGML_GPU_SCORE=1` to save memory. One processor reached 89 °C.
 - If a helper is lost, the main machine carries on alone, and slower.
-- Two of the four machines had processor faults during the last tests: programs stopped at valid instructions, six times in one day. Both run below their standard voltage, which is the likely cause, not a proven one.
+- Two of the four machines had processor faults on 31 December 2026: programs stopped at valid instructions, six times in one day. Both ran below their standard voltage. Back at standard voltage, neither had another one up to 2 January 2027, and the long read above ran in that time. This makes the low voltage the likely cause, not a proven one.
 
 ### Settings
 
@@ -119,6 +155,8 @@ The task graph above also used a small draft layer, with `--spec-type ngram-simp
 | `GGML_SPLIT_MESH=0` | main | Machines answer the main one instead of exchanging directly |
 | `GGML_SPLIT_BUSY` | both | Microseconds to ask the network card itself for data before waiting for its interrupt. 50 was used here. Off by default |
 | `GGML_SPLIT_URGENT=1` | main | Goes before other programs while calculating |
+| `GGML_SPLIT_PAST=8` | both | Keeps the history of the attention layers in 8 bits. For long conversations. Off by default |
+| `LLAMA_ATTN_ROT_DISABLE=1` | main | llama.cpp's own setting. Needed with `--cache-type-k q8_0` |
 | `GGML_SPLIT_OWN_BATCH` | main | Share of the work the main machine keeps. 0.25 suited three helpers, 0.40 two |
 | `GGML_SPLIT_FFN=0`, `GGML_SPLIT_GDN=0`, `GGML_SPLIT_ATTN=0` | main | Share feed-forward blocks, delta-net layers or attention layers matrix by matrix instead of whole |
 | `GGML_SPLIT_EXACT=1` | main | Helpers send their sums as 32-bit numbers instead of 16-bit ones. Slower |
@@ -159,6 +197,7 @@ The base is llama.cpp `b13368`.
 - **Every large matrix is divided by rows** (`sse2-net.h`). Each machine computes a block and the main machine puts the parts together.
 - **Fewer trips over the network.** A round trip takes about 0.4 ms, so the number of trips matters more than the amount of data. Two matrices with the same input travel together. A feed-forward block is one trip (`sse2-ffn.h`), and so is a whole delta-net layer (`sse2-dnet.h`, `sse2-net-dnet.h`), which 18 of the model's 24 layers use. The other 6 are normal attention layers, also one trip each. That left about 49 trips per token, until the machines began to exchange directly.
 - **Whole attention layers** (`sse2-attn.h`, `sse2-net-attn.h`). For every new token these layers look back over the whole conversation, which the main machine used to do alone. Now each machine does 2 of the 8 heads and keeps its own copy of the part of the history they need, as plain 32-bit numbers. The main machine still has the complete history, so nothing is lost with a helper. After 1,452 tokens, writing went from 4.51 to 6.40 tokens a second.
+- **History in 8 bits** (`sse2-attn.h`). Keys and values are first turned with a Hadamard rotation, which spreads a few large numbers over all of them, so 8 bits are enough. The products of two turned vectors stay the same. Scores and sums are then computed in whole numbers, 16 earlier tokens at a time, which fits the processor's fastest memory. With 32,768 tokens of history, writing went from 4.9 to 7.5 tokens a second and reading from 13.4 to 25.7. In both kinds of history, earlier tokens with a weight below e⁻²⁵ of the largest are skipped.
 - **Batches are shared too**, which doubled reading speed and made guessing worthwhile.
 - **Smaller and earlier replies.** Sums travel as 16-bit numbers with one scale per 64 rows, half the size of before. Helpers send a reply in up to four pieces while they compute the rest, and put batches of up to 32 tokens first. With graphics chips scoring batches as well, a code edit with guessing went from 10.76 to 15.43 tokens a second.
 - **Helpers sleep while waiting and go first while calculating.** Before, 13 to 18 % of blocks took twice as long, because Linux put both threads on one core or let other programs in. Together with one trip per feed-forward block: 3.90 to about 5.1.
@@ -181,6 +220,8 @@ The graphics chip on each machine computes part of the layer matrices (`sse2-gpu
 - **Weights are stored 64 rows side by side**, so neighbouring threads of the chip read neighbouring memory, and bytes become numbers by a plain conversion instead of a packing function. Together: from about 15 to about 25 billion weights a second. Scoring one token also uses the new order, and went from about 17 to 12 ms.
 - **One large job instead of several small ones.** Handing over a job costs 0.25 to 0.4 ms, whatever its size. One job of 1,024 rows took 0.72 ms, four of 256 rows took 1.70 ms.
 - **The driver needs processor time too.** It sends work to the chip from a thread of its own, which got no time because both cores were busy. The program sets `RADEON_THREAD=0`, which avoids that thread.
+- **Places on the chip are given back.** Every recorded job has a place in a table on the chip. Helpers kept the places of earlier server starts, so the table filled up and the chip was no longer used, with the larger model below after 16 starts. Now a dropped matrix returns its place.
+- **A fixed clock helps a little.** The driver's automatic mode often leaves the chip at 275 MHz, probably because each job is too short to notice. Writing `high` to `/sys/class/drm/card*/device/power_dpm_force_performance_level` on all four machines keeps it at 444 MHz: prose with guessing went from 18.77 to 19.42 tokens a second and new code from 19.41 to 20.54 (one run each). The graphs above were measured in automatic mode. The chips get warmer, so watch the temperature and write `auto` afterwards.
 
 ### Guessing ahead
 
@@ -243,6 +284,10 @@ Speed with `llama-bench`, on A4-3310MX machines, tokens a second:
 - **Numbers from the helpers**, with 32-bit replies: 190 million compared with the main machine's own while reading 505 tokens and guessing, none differed.
 - **Memory checkers** on three helpers with the graphics chips on, reading 505 tokens and guessing: no errors.
 - **16-bit sums:** rounding can change words, but showed no measurable loss: +0.006 ± 0.008 per word against 32 bits over 701 words.
+- **8-bit history:** perplexity over eight separate texts, 6,144 tokens in all: 15.529 with exact 32-bit numbers, 15.549 with 16 bits, 15.528 with 8 bits.
+- **8-bit history in `llama-server`:** a prompt of 6,326 tokens was read at 50.1 tokens a second instead of 40.0, and the answer after it written at 13.5 instead of 11.5 (one run each, no guessing). The wording of answers can change: two of three short ones did.
+- **Full-size history after this change:** three test answers of 160 to 220 tokens with guessing, and two of them also without, were the same as before it, character for character.
+- **Places on the chip:** one server start takes more than 130 of them on each helper. Five starts in a row fitted into 600.
 
 ### Tried without gain
 
@@ -254,3 +299,19 @@ Speed with `llama-bench`, on A4-3310MX machines, tokens a second:
 - Storing the attention history in another order: 7.07 against 7.10 tokens a second.
 - Guessing more the longer the repeated text is: faster without the draft layer (15.1 to 16.6 on a README edit), slightly slower with it.
 - Pinning the helpers' threads to cores. On the main machine it does help.
+- Letting Qwen3.5-2B think first: 11 of 20 coding and maths questions right, 12 without, with about 2,100 tokens an answer.
+- Running some of Qwen's layers twice, as others have tried with larger models: 41 to 48 of 76 questions right, against 51 for the unchanged model.
+
+### Being tried: a larger model
+
+NVIDIA's Nemotron-Labs-Dory2.0-4B also runs on these four machines, **but the code for it is not in this branch yet**. It passes its text through the middle layers once or more often ("loops"). First results, tokens a second in `llama-server`, clock fixed:
+
+| | Qwen3.5-2B | Dory, one loop | Dory, two loops |
+|---|---|---|---|
+| Prose | 19.4 | 11.2 | 8.1 |
+| New code | 20.5 | 12.2 | 8.7 |
+| 76 mixed questions, no thinking | 51 right | 63 right | 63 right |
+| 77 harder coding tasks, no thinking | not run | 11 right | 24 right |
+| The same tasks, with up to 2,000 tokens of thinking | not run | 25 right | 36 right |
+
+All speeds are with guessing. For Dory, a small layer trained on its own answers with one loop makes the guesses. The quality tests ran on a PC. In the coding tasks, the answer itself was cut off after 900 tokens. Without thinking, that stopped 50 of the 77 answers with one loop and 45 with two, about half of them in the middle of the code, so those two scores would be higher with more room. With thinking it stopped 6 and 2. Without the limit, the model often thinks for more than 4,000 tokens and never gets to an answer.
